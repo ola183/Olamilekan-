@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v3.0
+name: Build MOOREX Hub APK v3.1
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
-          key: morex-debug-keystore-v3
+          key: morex-debug-keystore-v31
 
       - name: Write Gradle project files
         run: |
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 30
-                  versionName = "3.0"
+                  versionCode = 31
+                  versionName = "3.1"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -127,11 +127,13 @@ jobs:
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.READ_CONTACTS" />
               <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
               <uses-permission android:name="android.permission.FLASHLIGHT" />
               <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
@@ -163,10 +165,20 @@ jobs:
                       android:name=".HubKeepAliveService"
                       android:enabled="true"
                       android:exported="false"
-                      android:foregroundServiceType="specialUse">
+                      android:foregroundServiceType="specialUse|microphone">
                       <property
                           android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="Voice assistant overlay and scheduled hourly announcement service" />
+                          android:value="Voice assistant overlay, caller announcement, clap finder, and hourly service" />
+                  </service>
+
+                  <service
+                      android:name=".MorexNotificationListener"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
                   </service>
 
                   <receiver
@@ -342,6 +354,12 @@ jobs:
                   }
               }
 
+              fun speakThreeTimes(ctx: Context, phrase: String) {
+                  MorexVoiceEngine.speak(ctx, phrase, utteranceId = "clap-1", queueMode = TextToSpeech.QUEUE_FLUSH)
+                  MorexVoiceEngine.speak(ctx, phrase, utteranceId = "clap-2", queueMode = TextToSpeech.QUEUE_ADD)
+                  MorexVoiceEngine.speak(ctx, phrase, utteranceId = "clap-3", queueMode = TextToSpeech.QUEUE_ADD)
+              }
+
               fun stop() {
                   try { tts?.stop() } catch (_: Exception) {}
               }
@@ -378,6 +396,346 @@ jobs:
                       }
                   }
                   return null
+              }
+          }
+          EOF
+
+      - name: Write Batch 1 notification, caller, and clap finder classes
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/MorexNotificationListener.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.app.Notification
+          import android.app.RemoteInput
+          import android.content.Intent
+          import android.os.Bundle
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+
+          data class IncomingMsgItem(
+              val appLabel: String,
+              val sender: String,
+              val body: String,
+              val replyAction: Notification.Action?
+          )
+
+          object IncomingMessageStore {
+              @Volatile
+              var latest: IncomingMsgItem? = null
+          }
+
+          class MorexNotificationListener : NotificationListenerService() {
+
+              private val supportedPackages = setOf(
+                  "com.whatsapp",
+                  "com.whatsapp.w4b",
+                  "com.google.android.apps.messaging",
+                  "com.android.mms"
+              )
+
+              override fun onNotificationPosted(sbn: StatusBarNotification?) {
+                  val item = sbn ?: return
+                  if (item.packageName !in supportedPackages) return
+                  val extras = item.notification?.extras ?: return
+
+                  val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                  val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                      ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
+
+                  if (sender.isBlank() && body.isBlank()) return
+
+                  val appLabel = when (item.packageName) {
+                      "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
+                      else -> "SMS"
+                  }
+
+                  val replyAct = findReplyAction(item.notification)
+                  val msgItem = IncomingMsgItem(
+                      appLabel = appLabel,
+                      sender = if (sender.isBlank()) "someone" else sender,
+                      body = body,
+                      replyAction = replyAct
+                  )
+                  IncomingMessageStore.latest = msgItem
+
+                  val spoken = if (body.isBlank()) {
+                      "New $appLabel notification from ${msgItem.sender}."
+                  } else {
+                      "New $appLabel from ${msgItem.sender}: ${body.take(180)}."
+                  }
+                  MorexVoiceEngine.speak(this, spoken, queueMode = TextToSpeech.QUEUE_ADD)
+              }
+
+              private fun findReplyAction(notif: Notification): Notification.Action? {
+                  val actions = notif.actions ?: return null
+                  for (act in actions) {
+                      val inputs = act.remoteInputs
+                      if (inputs != null && inputs.isNotEmpty()) {
+                          return act
+                      }
+                  }
+                  return null
+              }
+
+              companion object {
+                  fun readLatest(ctx: android.content.Context): String {
+                      val msg = IncomingMessageStore.latest
+                          ?: return "There are no recent SMS or WhatsApp messages."
+                      return if (msg.body.isBlank()) {
+                          "Latest ${msg.appLabel} message is from ${msg.sender}."
+                      } else {
+                          "Latest ${msg.appLabel} message from ${msg.sender} says: ${msg.body}."
+                      }
+                  }
+
+                  fun sendVoiceReply(ctx: android.content.Context, replyText: String): String {
+                      val clean = replyText.trim()
+                      if (clean.isBlank()) return "Please say what you want to reply."
+
+                      val msg = IncomingMessageStore.latest
+                          ?: return "No recent SMS or WhatsApp message to reply to."
+
+                      val act = msg.replyAction
+                      val inputs = act?.remoteInputs
+                      if (act != null && inputs != null && inputs.isNotEmpty()) {
+                          return try {
+                              val fillIntent = Intent()
+                              val bundle = Bundle()
+                              for (ri in inputs) {
+                                  bundle.putCharSequence(ri.resultKey, clean)
+                              }
+                              RemoteInput.addResultsToIntent(inputs, fillIntent, bundle)
+                              act.actionIntent.send(ctx, 0, fillIntent)
+                              "Replied to ${msg.sender} on ${msg.appLabel}: $clean."
+                          } catch (_: Exception) {
+                              "Could not send quick reply directly to ${msg.sender}."
+                          }
+                      }
+
+                      return "This ${msg.appLabel} notification from ${msg.sender} does not support direct quick reply."
+                  }
+
+                  fun matchesReadCommand(t: String): Boolean {
+                      val norm = t.lowercase(Locale.US).trim()
+                      return norm.contains("read") && (norm.contains("message") || norm.contains("whatsapp") || norm.contains("sms") || norm.contains("notification"))
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/CallerAnnouncer.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.ContactsContract
+          import android.speech.tts.TextToSpeech
+          import android.telephony.PhoneStateListener
+          import android.telephony.TelephonyCallback
+          import android.telephony.TelephonyManager
+          import androidx.core.content.ContextCompat
+
+          class CallerAnnouncer(private val ctx: Context) {
+
+              private var tm: TelephonyManager? = null
+              private var lastAnnouncedNumber = ""
+              private var lastAnnouncedAt = 0L
+
+              @Suppress("DEPRECATION")
+              private val legacyListener = object : PhoneStateListener() {
+                  @Deprecated("Deprecated in Java")
+                  override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                      if (state == TelephonyManager.CALL_STATE_RINGING) {
+                          announceCaller(phoneNumber)
+                      }
+                  }
+              }
+
+              private val modernCallback by lazy {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                          override fun onCallStateChanged(state: Int) {
+                              if (state == TelephonyManager.CALL_STATE_RINGING) {
+                                  announceCaller(null)
+                              }
+                          }
+                      }
+                  } else {
+                      null
+                  }
+              }
+
+              fun start() {
+                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                      return
+                  }
+                  val mgr = ctx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+                  tm = mgr
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          val cb = modernCallback ?: return
+                          mgr.registerTelephonyCallback(ctx.mainExecutor, cb)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          mgr.listen(legacyListener, PhoneStateListener.LISTEN_CALL_STATE)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun stop() {
+                  val mgr = tm ?: return
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          modernCallback?.let { mgr.unregisterTelephonyCallback(it) }
+                      } else {
+                          @Suppress("DEPRECATION")
+                          mgr.listen(legacyListener, PhoneStateListener.LISTEN_NONE)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun announceCaller(rawNumber: String?) {
+                  val now = System.currentTimeMillis()
+                  val cleanNum = rawNumber?.trim().orEmpty()
+                  if (cleanNum.isNotEmpty() && cleanNum == lastAnnouncedNumber && now - lastAnnouncedAt < 6000L) {
+                      return
+                  }
+                  lastAnnouncedNumber = cleanNum
+                  lastAnnouncedAt = now
+
+                  val callerLabel = if (cleanNum.isNotEmpty()) {
+                      lookupContactName(cleanNum) ?: cleanNum
+                  } else {
+                      "someone"
+                  }
+                  MorexVoiceEngine.speak(ctx, "Incoming call from $callerLabel.", queueMode = TextToSpeech.QUEUE_FLUSH)
+              }
+
+              private fun lookupContactName(number: String): String? {
+                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                      return null
+                  }
+                  return try {
+                      val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+                      ctx.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
+                          if (c.moveToFirst()) c.getString(0) else null
+                      }
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/ClapFinderMonitor.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import androidx.core.content.ContextCompat
+          import java.util.concurrent.atomic.AtomicBoolean
+          import kotlin.math.abs
+
+          class ClapFinderMonitor(private val ctx: Context) {
+
+              private val running = AtomicBoolean(false)
+              private var worker: Thread? = null
+              private var lastTriggeredAt = 0L
+
+              fun start() {
+                  if (running.getAndSet(true)) return
+                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      running.set(false)
+                      return
+                  }
+
+                  worker = Thread {
+                      val sampleRate = 16000
+                      val minBuf = AudioRecord.getMinBufferSize(
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT
+                      )
+                      if (minBuf <= 0) {
+                          running.set(false)
+                          return@Thread
+                      }
+
+                      var recorder: AudioRecord? = null
+                      try {
+                          recorder = AudioRecord(
+                              MediaRecorder.AudioSource.MIC,
+                              sampleRate,
+                              AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT,
+                              minBuf * 2
+                          )
+                          if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                              recorder.release()
+                              running.set(false)
+                              return@Thread
+                          }
+                          recorder.startRecording()
+
+                          val buf = ShortArray(minBuf / 2)
+                          var spikeCount = 0
+                          var windowStart = 0L
+
+                          while (running.get()) {
+                              val read = recorder.read(buf, 0, buf.size)
+                              if (read <= 0) continue
+
+                              var peak = 0
+                              for (i in 0 until read) {
+                                  val v = abs(buf[i].toInt())
+                                  if (v > peak) peak = v
+                              }
+
+                              if (peak > 23000) {
+                                  val now = System.currentTimeMillis()
+                                  if (windowStart == 0L || now - windowStart > 1400L) {
+                                      windowStart = now
+                                      spikeCount = 1
+                                  } else {
+                                      spikeCount++
+                                  }
+
+                                  if (spikeCount >= 2 && now - lastTriggeredAt > 4000L) {
+                                      lastTriggeredAt = now
+                                      spikeCount = 0
+                                      windowStart = 0L
+                                      MorexVoiceEngine.speakThreeTimes(ctx, "Hey, I'm here.")
+                                  }
+                              }
+                          }
+                      } catch (_: Exception) {
+                      } finally {
+                          try { recorder?.stop() } catch (_: Exception) {}
+                          try { recorder?.release() } catch (_: Exception) {}
+                          running.set(false)
+                      }
+                  }.apply {
+                      isDaemon = true
+                      start()
+                  }
+              }
+
+              fun stop() {
+                  running.set(false)
+                  try { worker?.interrupt() } catch (_: Exception) {}
+                  worker = null
               }
           }
           EOF
@@ -465,6 +823,8 @@ jobs:
               private var appVisible = false
 
               private val orb by lazy { OrbOverlay(this) { onOrbTap() } }
+              private val callerAnnouncer by lazy { CallerAnnouncer(this) }
+              private val clapFinder by lazy { ClapFinderMonitor(this) }
 
               private val powerReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context, intent: Intent?) {
@@ -501,7 +861,7 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v3.0 Ready")
+                      .setContentTitle("MOOREX AI Hub v3.1 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -511,8 +871,10 @@ jobs:
               }
 
               private fun onOrbTap() {
-                  val i = Intent(this, VoiceActivity::class.java)
-                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  val i = Intent(this, VoiceActivity::class.java).apply {
+                      putExtra("greet", true)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  }
                   try { startActivity(i) } catch (_: Exception) {}
               }
 
@@ -563,6 +925,8 @@ jobs:
                   createChannel()
                   startForeground(NOTIF_ID, buildNotification())
                   MorexVoiceEngine.ensure(this)
+                  callerAnnouncer.start()
+                  clapFinder.start()
                   ContextCompat.registerReceiver(
                       this,
                       powerReceiver,
@@ -595,6 +959,8 @@ jobs:
 
               override fun onDestroy() {
                   orb.hide()
+                  callerAnnouncer.stop()
+                  clapFinder.stop()
                   try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
                   super.onDestroy()
               }
@@ -828,6 +1194,7 @@ jobs:
 
                   return help(t)
                       ?: kbFact(raw)
+                      ?: readOrReplyMessages(ctx, raw, t)
                       ?: battery(ctx, t)
                       ?: torch(ctx, t)
                       ?: volume(ctx, t)
@@ -837,6 +1204,19 @@ jobs:
                       ?: web(t)
                       ?: settings(t)
                       ?: notes(ctx, raw, t)
+              }
+
+              private fun readOrReplyMessages(ctx: Context, raw: String, t: String): CmdResult? {
+                  val replyMatch = Regex("^(reply|respond|answer)( to (it|them|message|whatsapp|sms))?( saying| that says| with)?[ :]+(.+)$", RegexOption.IGNORE_CASE).find(raw.trim().trimEnd('.', '?', '!'))
+                  if (replyMatch != null) {
+                      val replyText = replyMatch.groupValues[5].trim()
+                      return CmdResult(MorexNotificationListener.sendVoiceReply(ctx, replyText))
+                  }
+
+                  if (MorexNotificationListener.matchesReadCommand(t)) {
+                      return CmdResult(MorexNotificationListener.readLatest(ctx))
+                  }
+                  return null
               }
 
               private fun kbFact(raw: String): CmdResult? {
@@ -849,9 +1229,9 @@ jobs:
                       t == "what are your commands" || t == "show me what you can do" || t == "how can you help me"
                   if (!asks) return null
                   return CmdResult(
-                      "I can call and message your contacts, open apps, set alarms and timers, give directions, " +
-                          "take notes, answer offline info about you, turn the flashlight on and off, change the volume, " +
-                          "tell you the time and battery, or describe what the camera sees."
+                      "I can call and message your contacts, read and reply to WhatsApp or SMS notifications, announce who is calling, " +
+                          "respond when you clap, open apps, set alarms and timers, give directions, take notes, answer offline info about you, " +
+                          "turn the flashlight on and off, change the volume, tell you the time and battery, or describe what the camera sees."
                   )
               }
 
@@ -1290,8 +1670,8 @@ jobs:
                   if (finished) return
                   if (greet) {
                       orbView.mode = 3
-                      label.text = "How can I help you?"
-                      MorexVoiceEngine.speak(this, "How can I help you?", "greet")
+                      label.text = "Hey, I'm listening."
+                      MorexVoiceEngine.speak(this, "Hey, I'm listening.", "greet")
                   } else {
                       startListening()
                   }
@@ -2233,7 +2613,15 @@ jobs:
                   registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
 
               fun requestMic() {
-                  permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+                  permissionLauncher.launch(
+                      arrayOf(
+                          Manifest.permission.RECORD_AUDIO,
+                          Manifest.permission.CAMERA,
+                          Manifest.permission.READ_PHONE_STATE,
+                          Manifest.permission.READ_CONTACTS,
+                          Manifest.permission.CALL_PHONE
+                      )
+                  )
               }
 
               @SuppressLint("SetJavaScriptEnabled")
@@ -2246,6 +2634,12 @@ jobs:
                   } else {
                       @Suppress("DEPRECATION")
                       startService(svc)
+                  }
+
+                  MorexVoiceEngine.ensure(this) {
+                      runOnUiThread {
+                          MorexVoiceEngine.speak(this, "Hey, I'm listening.", "hub-open")
+                      }
                   }
 
                   web = WebView(this).apply {
@@ -2290,7 +2684,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.0 Offline</h2><p><a style='color:#2EE6A8' href='$homeUrl'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.1 Offline</h2><p><a style='color:#2EE6A8' href='$homeUrl'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -2349,7 +2743,7 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                   if (micOk && !Settings.canDrawOverlays(this)) {
                       val prefs = getSharedPreferences("morex_orb", MODE_PRIVATE)
                       val lastPrompt = prefs.getLong("last_overlay_prompt", 0L)
@@ -2371,7 +2765,7 @@ jobs:
               private fun handleListenIntent(intent: Intent?) {
                   if (intent?.getBooleanExtra("orb_listen", false) != true) return
                   intent?.removeExtra("orb_listen")
-                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                       requestMic()
                       return
                   }
@@ -2407,20 +2801,20 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v3.0
+      - name: Build MOOREX Hub APK v3.1
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Upload MOOREX Hub v3.0 Artifact
+      - name: Upload MOOREX Hub v3.1 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v3.0-APK
+          name: MOOREX-Hub-v3.1-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v3.0
+      - name: Publish Release v3.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.0.apk
-          gh release create "hub-v3-0-${{ github.run_number }}" MOOREX-Hub-v3.0.apk \
-            --title "MOOREX Hub APK v3.0 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v3.0: unified MorexVoiceEngine TTS, built-in offline knowledge base, safer foreground service and overlay handling, conversation memory, camera vision/OCR, alarms and timers, maps, notes, flashlight, volume, battery, settings shortcuts, calling, messaging, app launching, and floating orb."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.1.apk
+          gh release create "hub-v3-1-${{ github.run_number }}" MOOREX-Hub-v3.1.apk \
+            --title "MOOREX Hub APK v3.1 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.1 Batch 1: Hey I'm listening on hub open, SMS and WhatsApp notification reading (17), voice message replies (18), incoming caller announcement (19), clap finder speaking Hey I'm here 3x, plus v3.0 core voice, offline KB, vision/OCR, and device controls."
