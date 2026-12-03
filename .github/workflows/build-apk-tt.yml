@@ -1,0 +1,2426 @@
+name: Build MOOREX Hub APK v3.0
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-apk-tt.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-morex-hub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Cache MOOREX Hub signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: morex-debug-keystore-v3
+
+      - name: Write Gradle project files
+        run: |
+          set -e
+          rm -rf app settings.gradle.kts build.gradle.kts gradle.properties
+          mkdir -p app/src/main/java/com/olamoore/morex app/src/main/res/values app/src/main/res/drawable app/src/main/res/xml app/src/main/assets
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MorexHub"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.olamoore.morex"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.olamoore.morex"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 30
+                  versionName = "3.0"
+                  ndk {
+                      abiFilters += listOf("armeabi-v7a")
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.webkit:webkit:1.11.0")
+          }
+          EOF
+
+      - name: Write AndroidManifest and resources
+        run: |
+          set -e
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.FLASHLIGHT" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+              <queries>
+                  <package android:name="com.olamoore.morex.wake" />
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_morex"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.Morex"
+                  android:usesCleartextTraffic="false">
+
+                  <service
+                      android:name=".HubKeepAliveService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Voice assistant overlay and scheduled hourly announcement service" />
+                  </service>
+
+                  <receiver
+                      android:name=".HubBootReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.USER_PRESENT" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="com.olamoore.morex.ACTION_VOICE_QUERY" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".VoiceActivity"
+                      android:exported="false"
+                      android:theme="@style/Theme.MorexTransparent"
+                      android:launchMode="singleInstance"
+                      android:taskAffinity=""
+                      android:excludeFromRecents="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden" />
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="com.olamoore.morex.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">MOOREX AI</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.Morex" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowBackground">#050914</item>
+                  <item name="android:statusBarColor">#050914</item>
+                  <item name="android:navigationBarColor">#050914</item>
+              </style>
+              <style name="Theme.MorexTransparent" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:backgroundDimEnabled">false</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="photos" path="photos/" />
+          </paths>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_morex.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="96dp"
+              android:height="96dp"
+              android:viewportWidth="96"
+              android:viewportHeight="96">
+              <path
+                  android:fillColor="#050914"
+                  android:pathData="M18,0 H78 A18,18 0 0 1 96,18 V78 A18,18 0 0 1 78,96 H18 A18,18 0 0 1 0,78 V18 A18,18 0 0 1 18,0 Z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#2EE6A8"
+                  android:strokeWidth="5"
+                  android:pathData="M48,18 A30,30 0 1 1 47.99,18 Z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:strokeColor="#9FB6CC"
+                  android:strokeWidth="3"
+                  android:pathData="M48,28 A20,20 0 1 1 47.99,28 Z" />
+              <path
+                  android:fillColor="#2EE6A8"
+                  android:pathData="M48,40 A8,8 0 1 1 47.99,40 Z" />
+          </vector>
+          EOF
+
+      - name: Write MorexVoiceEngine.kt and OfflineKnowledgeBase.kt
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/MorexVoiceEngine.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+
+          object MorexVoiceEngine {
+
+              private var tts: TextToSpeech? = null
+              private var ready = false
+              private val pending = ArrayList<Triple<String, String, Int>>()
+              private var listener: UtteranceProgressListener? = null
+
+              fun ensure(ctx: Context, onReady: (() -> Unit)? = null) {
+                  if (tts != null) {
+                      if (ready && onReady != null) onReady()
+                      return
+                  }
+                  tts = TextToSpeech(ctx.applicationContext) { status ->
+                      val engine = tts
+                      if (status == TextToSpeech.SUCCESS && engine != null) {
+                          val langRes = engine.setLanguage(Locale("en", "NG"))
+                          if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                              engine.setLanguage(Locale.US)
+                          }
+                          listener?.let { engine.setOnUtteranceProgressListener(it) }
+                          ready = true
+                          for (item in pending) {
+                              engine.speak(item.first, item.third, null, item.second)
+                          }
+                          pending.clear()
+                          onReady?.invoke()
+                      }
+                  }
+              }
+
+              fun setListener(l: UtteranceProgressListener?) {
+                  listener = l
+                  tts?.setOnUtteranceProgressListener(l)
+              }
+
+              fun speak(
+                  ctx: Context,
+                  text: String,
+                  utteranceId: String = "morex-" + System.nanoTime(),
+                  queueMode: Int = TextToSpeech.QUEUE_FLUSH,
+                  rate: Float? = null,
+                  pitch: Float? = null
+              ) {
+                  ensure(ctx) {
+                      val engine = tts ?: return@ensure
+                      if (rate != null) engine.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
+                      if (pitch != null) engine.setPitch(pitch.coerceIn(0.5f, 2.0f))
+                      engine.speak(text, queueMode, null, utteranceId)
+                  }
+                  if (!ready) {
+                      pending.add(Triple(text, utteranceId, queueMode))
+                  }
+              }
+
+              fun stop() {
+                  try { tts?.stop() } catch (_: Exception) {}
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/OfflineKnowledgeBase.kt <<'EOF'
+          package com.olamoore.morex
+
+          import java.util.Locale
+
+          object OfflineKnowledgeBase {
+
+              private val entries: List<Pair<List<String>, String>> = listOf(
+                  listOf("who am i", "my name", "who is ola moore", "who is olamilekan", "who is hadi") to
+                      "You are Ola Moore, also known as Olamilekan or Hadi.",
+                  listOf("where did i work", "carvey", "calculus", "who is the ceo", "ceo of carvey", "mr asimiyu", "asimiyu") to
+                      "Ola Moore worked at Carvey, also called calculus, under CEO Mr asimiyu.",
+                  listOf("my phone number", "what is my number", "phone no", "contact number") to
+                      "Your phone number is 09150952718.",
+                  listOf("what is moorex", "who made you", "who created you", "about moorex") to
+                      "I am Morex, your custom AI voice assistant built for Ola Moore."
+              )
+
+              fun lookup(rawQuery: String): String? {
+                  val q = rawQuery.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
+                  if (q.isBlank()) return null
+
+                  for ((triggers, answer) in entries) {
+                      for (t in triggers) {
+                          if (q == t || q.contains(t)) {
+                              return answer
+                          }
+                      }
+                  }
+                  return null
+              }
+          }
+          EOF
+
+      - name: Write HubBootReceiver.kt and HubKeepAliveService.kt
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/HubBootReceiver.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.BroadcastReceiver
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+
+          class HubBootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent?) {
+                  val hubSvc = Intent(context, HubKeepAliveService::class.java)
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(hubSvc)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          context.startService(hubSvc)
+                      }
+                  } catch (_: Exception) {
+                  }
+
+                  val orbIntent = Intent("WAKE_ENSURE").apply {
+                      component = ComponentName(
+                          "com.olamoore.morex.wake",
+                          "com.olamoore.morex.wake.SilentWakeService"
+                      )
+                  }
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(orbIntent)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          context.startService(orbIntent)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/HubKeepAliveService.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.os.Build
+          import android.os.IBinder
+          import android.speech.tts.TextToSpeech
+          import androidx.core.app.NotificationCompat
+          import androidx.core.content.ContextCompat
+          import java.util.Calendar
+
+          class HubKeepAliveService : Service() {
+
+              companion object {
+                  const val CHANNEL_ID = "morex_hub_permanent_channel"
+                  const val NOTIF_ID = 9202
+                  const val ACTION_HOURLY = "com.olamoore.morex.ACTION_HOURLY_TIME"
+                  const val ACTION_ORB_SHOW = "com.olamoore.morex.ACTION_ORB_SHOW"
+                  const val ACTION_ORB_HIDE = "com.olamoore.morex.ACTION_ORB_HIDE"
+
+                  const val QUIET_START_HOUR = 23
+                  const val QUIET_END_HOUR = 6
+
+                  const val CHARGE_MESSAGE = "Thanks for charging me. Morex is appreciated."
+              }
+
+              private var lastChargeSpoken = 0L
+              private var appVisible = false
+
+              private val orb by lazy { OrbOverlay(this) { onOrbTap() } }
+
+              private val powerReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent?) {
+                      if (intent?.action != Intent.ACTION_POWER_CONNECTED) return
+                      val now = System.currentTimeMillis()
+                      if (now - lastChargeSpoken < 60000L) return
+                      lastChargeSpoken = now
+                      MorexVoiceEngine.speak(context, CHARGE_MESSAGE, queueMode = TextToSpeech.QUEUE_ADD)
+                  }
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val ch = NotificationChannel(
+                          CHANNEL_ID,
+                          "MOOREX Hub Permanent Service",
+                          NotificationManager.IMPORTANCE_LOW
+                      ).apply {
+                          setShowBadge(false)
+                          enableVibration(false)
+                          setSound(null, null)
+                      }
+                      nm.createNotificationChannel(ch)
+                  }
+              }
+
+              private fun buildNotification(): Notification {
+                  val talk = Intent(this, VoiceActivity::class.java)
+                  talk.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  val pi = PendingIntent.getActivity(
+                      this, 0,
+                      talk,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  return NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("MOOREX AI Hub v3.0 Ready")
+                      .setContentText("Tap to talk to Morex")
+                      .setSmallIcon(R.drawable.ic_morex)
+                      .setContentIntent(pi)
+                      .setSilent(true)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              private fun onOrbTap() {
+                  val i = Intent(this, VoiceActivity::class.java)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  try { startActivity(i) } catch (_: Exception) {}
+              }
+
+              private fun speakTime() {
+                  val cal = Calendar.getInstance()
+                  cal.add(Calendar.MINUTE, 30)
+                  val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+
+                  if (hour24 >= QUIET_START_HOUR || hour24 < QUIET_END_HOUR) return
+
+                  val hour12 = if (hour24 % 12 == 0) 12 else hour24 % 12
+                  val part = if (hour24 < 12) "AM" else "PM"
+                  MorexVoiceEngine.speak(this, "The time is $hour12 $part.", queueMode = TextToSpeech.QUEUE_ADD)
+              }
+
+              private fun scheduleNextHour() {
+                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+                  val cal = Calendar.getInstance().apply {
+                      add(Calendar.HOUR_OF_DAY, 1)
+                      set(Calendar.MINUTE, 0)
+                      set(Calendar.SECOND, 0)
+                      set(Calendar.MILLISECOND, 0)
+                  }
+
+                  val intent = Intent(this, HubKeepAliveService::class.java).setAction(ACTION_HOURLY)
+                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      PendingIntent.getForegroundService(this, 77, intent, flags)
+                  } else {
+                      PendingIntent.getService(this, 77, intent, flags)
+                  }
+
+                  try {
+                      val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+                      if (canExact) {
+                          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+                      } else {
+                          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+                      }
+                  } catch (_: SecurityException) {
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pi)
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+                  startForeground(NOTIF_ID, buildNotification())
+                  MorexVoiceEngine.ensure(this)
+                  ContextCompat.registerReceiver(
+                      this,
+                      powerReceiver,
+                      IntentFilter(Intent.ACTION_POWER_CONNECTED),
+                      ContextCompat.RECEIVER_EXPORTED
+                  )
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  createChannel()
+                  startForeground(NOTIF_ID, buildNotification())
+
+                  val action = intent?.action
+                  if (action == ACTION_HOURLY) {
+                      speakTime()
+                  }
+                  if (action == ACTION_ORB_HIDE) {
+                      appVisible = true
+                  } else if (action == ACTION_ORB_SHOW) {
+                      appVisible = false
+                  }
+                  if (appVisible) {
+                      orb.hide()
+                  } else {
+                      orb.show()
+                  }
+                  scheduleNextHour()
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  orb.hide()
+                  try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+
+      - name: Write OrbOverlay.kt, OrbView.kt, and DeviceCommands.kt
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/OrbOverlay.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import kotlin.math.abs
+
+          class OrbOverlay(private val ctx: Context, private val onTap: () -> Unit) {
+
+              private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val prefs = ctx.getSharedPreferences("morex_orb", Context.MODE_PRIVATE)
+              private var orb: View? = null
+
+              private fun dp(v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
+
+              fun show() {
+                  if (orb != null) return
+                  if (!Settings.canDrawOverlays(ctx)) return
+
+                  val size = dp(64)
+                  val root = OrbView(ctx)
+                  root.alpha = 0.95f
+
+                  val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  } else {
+                      WindowManager.LayoutParams.TYPE_PHONE
+                  }
+
+                  val lp = WindowManager.LayoutParams(
+                      size, size, type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = prefs.getInt("x", dp(8))
+                  lp.y = prefs.getInt("y", dp(300))
+
+                  var downX = 0f
+                  var downY = 0f
+                  var startX = 0
+                  var startY = 0
+                  var moved = false
+
+                  root.setOnTouchListener { v, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX
+                              downY = e.rawY
+                              startX = lp.x
+                              startY = lp.y
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (e.rawX - downX).toInt()
+                              val dy = (e.rawY - downY).toInt()
+                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                                  moved = true
+                              }
+                              if (moved) {
+                                  val dm = ctx.resources.displayMetrics
+                                  lp.x = (startX + dx).coerceIn(0, dm.widthPixels - size)
+                                  lp.y = (startY + dy).coerceIn(0, dm.heightPixels - size)
+                                  try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
+                              }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (moved) {
+                                  prefs.edit().putInt("x", lp.x).putInt("y", lp.y).apply()
+                              } else {
+                                  onTap()
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+
+                  try {
+                      wm.addView(root, lp)
+                      orb = root
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun hide() {
+                  val v = orb ?: return
+                  try { wm.removeView(v) } catch (_: Exception) {}
+                  orb = null
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/OrbView.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.SweepGradient
+          import android.os.SystemClock
+          import android.view.View
+          import kotlin.math.sin
+
+          // mode: 0 = idle, 1 = listening, 2 = thinking, 3 = speaking
+          class OrbView(ctx: Context) : View(ctx) {
+
+              var mode: Int = 0
+                  set(value) {
+                      field = value
+                      invalidate()
+                  }
+
+              private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+              private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+              private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+
+              private var shader: SweepGradient? = null
+              private var shaderAccent = 0
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                  super.onSizeChanged(w, h, oldw, oldh)
+                  shader = null
+              }
+
+              private fun ensureShader(cx: Float, cy: Float, accent: Int) {
+                  if (shader == null || shaderAccent != accent) {
+                      shader = SweepGradient(cx, cy, accent and 0x00FFFFFF, accent)
+                      shaderAccent = accent
+                  }
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  if (w <= 0f || h <= 0f) return
+
+                  val cx = w / 2f
+                  val cy = h / 2f
+                  val r = minOf(w, h) / 2f
+
+                  val now = SystemClock.uptimeMillis()
+                  val period = when (mode) {
+                      1 -> 1300L
+                      2 -> 750L
+                      3 -> 1000L
+                      else -> 3000L
+                  }
+                  val angle = (now % period).toFloat() / period.toFloat() * 360f
+                  val pulse = ((sin(now / 450.0) + 1.0) / 2.0).toFloat()
+                  val accent = when (mode) {
+                      1 -> 0xFFFFB020.toInt()
+                      2 -> 0xFF8AB4FF.toInt()
+                      else -> 0xFF2EE6A8.toInt()
+                  }
+
+                  fillPaint.color = 0xF2050914.toInt()
+                  canvas.drawCircle(cx, cy, r * 0.97f, fillPaint)
+
+                  val glowAlpha = (28 + 60 * pulse).toInt()
+                  glowPaint.color = (accent and 0x00FFFFFF) or (glowAlpha shl 24)
+                  canvas.drawCircle(cx, cy, r * (0.50f + 0.12f * pulse), glowPaint)
+
+                  val stroke = r * 0.11f
+                  ringPaint.strokeWidth = stroke
+
+                  ringPaint.shader = null
+                  ringPaint.color = (accent and 0x00FFFFFF) or (0x55 shl 24)
+                  canvas.drawCircle(cx, cy, r - stroke, ringPaint)
+
+                  ensureShader(cx, cy, accent)
+                  ringPaint.shader = shader
+                  canvas.save()
+                  canvas.rotate(angle, cx, cy)
+                  canvas.drawCircle(cx, cy, r - stroke, ringPaint)
+                  canvas.restore()
+                  ringPaint.shader = null
+
+                  fillPaint.color = accent
+                  canvas.drawCircle(cx, cy, r * (0.13f + 0.04f * pulse), fillPaint)
+
+                  postInvalidateDelayed(if (mode == 0) 66L else 33L)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/DeviceCommands.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.provider.AlarmClock
+          import android.provider.Settings
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.Locale
+
+          class CmdResult(val say: String, val launch: Intent? = null)
+
+          object DeviceCommands {
+
+              fun handle(ctx: Context, raw: String): CmdResult? {
+                  val t = raw.lowercase(Locale.US).trim().trimEnd('.', '?', '!').trim()
+                  if (t.isEmpty()) return null
+
+                  return help(t)
+                      ?: kbFact(raw)
+                      ?: battery(ctx, t)
+                      ?: torch(ctx, t)
+                      ?: volume(ctx, t)
+                      ?: timer(t)
+                      ?: alarm(t)
+                      ?: navigate(ctx, t)
+                      ?: web(t)
+                      ?: settings(t)
+                      ?: notes(ctx, raw, t)
+              }
+
+              private fun kbFact(raw: String): CmdResult? {
+                  val fact = OfflineKnowledgeBase.lookup(raw) ?: return null
+                  return CmdResult(fact)
+              }
+
+              private fun help(t: String): CmdResult? {
+                  val asks = t == "help" || t == "what can you do" || t == "what can you do for me" ||
+                      t == "what are your commands" || t == "show me what you can do" || t == "how can you help me"
+                  if (!asks) return null
+                  return CmdResult(
+                      "I can call and message your contacts, open apps, set alarms and timers, give directions, " +
+                          "take notes, answer offline info about you, turn the flashlight on and off, change the volume, " +
+                          "tell you the time and battery, or describe what the camera sees."
+                  )
+              }
+
+              private fun battery(ctx: Context, t: String): CmdResult? {
+                  val starts = listOf(
+                      "what's my battery", "what is my battery", "how much battery", "battery level",
+                      "battery percentage", "check my battery", "is my phone charging", "is my battery"
+                  )
+                  val match = starts.any { t.startsWith(it) }
+                  if (!match) return null
+
+                  val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                  val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                  val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                  val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+                  return CmdResult("Your battery is at $level percent" + (if (charging) " and charging." else "."))
+              }
+
+              private fun torch(ctx: Context, t: String): CmdResult? {
+                  if (t.split(" ").size > 6) return null
+                  val mentions = t.contains("flashlight") || t.contains("flash light") || t.contains("torch")
+                  if (!mentions) return null
+
+                  val off = t.contains(" off") || t.startsWith("off") || t.contains("stop") || t.contains("disable")
+                  val wantOn = !off
+
+                  return try {
+                      val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                      val camId = cm.cameraIdList.firstOrNull { cid ->
+                          val ch = cm.getCameraCharacteristics(cid)
+                          ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                              ch.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                      } ?: return CmdResult("Sorry, this phone has no flashlight.")
+                      cm.setTorchMode(camId, wantOn)
+                      CmdResult(if (wantOn) "Flashlight on." else "Flashlight off.")
+                  } catch (_: Exception) {
+                      CmdResult("Sorry, I could not control the flashlight.")
+                  }
+              }
+
+              private fun volume(ctx: Context, t: String): CmdResult? {
+                  val mentions = t.contains("volume") || t == "mute" || t == "unmute" || t == "mute the phone" ||
+                      t == "mute my phone" || t == "louder" || t == "quieter"
+                  if (!mentions || t.split(" ").size > 8) return null
+
+                  return try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                      val number = Regex("(\\d{1,3})").find(t)?.groupValues?.get(1)?.toIntOrNull()
+
+                      if (t.contains("unmute")) {
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, max / 2, AudioManager.FLAG_SHOW_UI)
+                          return CmdResult("Volume restored.")
+                      }
+                      if (t.contains("mute")) {
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI)
+                          return CmdResult("Muted.")
+                      }
+                      if (t.contains("max") || t.contains("full")) {
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI)
+                          return CmdResult("Volume at maximum.")
+                      }
+                      if (number != null && (t.contains("set") || t.contains(" to "))) {
+                          val pct = number.coerceIn(0, 100)
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, max * pct / 100, AudioManager.FLAG_SHOW_UI)
+                          return CmdResult("Volume set to $pct percent.")
+                      }
+
+                      val up = t.contains("up") || t.contains("increase") || t.contains("raise") || t.contains("louder")
+                      val down = t.contains("down") || t.contains("lower") || t.contains("decrease") || t.contains("quieter")
+                      if (up) {
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                          return CmdResult("Volume up.")
+                      }
+                      if (down) {
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                          am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                          return CmdResult("Volume down.")
+                      }
+                      null
+                  } catch (_: Exception) {
+                      CmdResult("Sorry, I could not change the volume.")
+                  }
+              }
+
+              private fun timer(t: String): CmdResult? {
+                  if (!t.contains("timer")) return null
+                  val hours = Regex("(\\d+)\\s*(hour|hours|hr|hrs)").find(t)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                  val mins = Regex("(\\d+)\\s*(minute|minutes|min|mins)").find(t)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                  val secs = Regex("(\\d+)\\s*(second|seconds|sec|secs)").find(t)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                  val total = hours * 3600 + mins * 60 + secs
+                  if (total <= 0) return null
+
+                  val parts = ArrayList<String>()
+                  if (hours > 0) parts.add(if (hours == 1) "1 hour" else "$hours hours")
+                  if (mins > 0) parts.add(if (mins == 1) "1 minute" else "$mins minutes")
+                  if (secs > 0) parts.add(if (secs == 1) "1 second" else "$secs seconds")
+
+                  val i = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                      putExtra(AlarmClock.EXTRA_LENGTH, total)
+                      putExtra(AlarmClock.EXTRA_MESSAGE, "Morex timer")
+                      putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  }
+                  return CmdResult("Timer set for ${parts.joinToString(" ")}.", i)
+              }
+
+              private fun alarm(t: String): CmdResult? {
+                  if (!(t.contains("alarm") || t.startsWith("wake me"))) return null
+                  if (t.contains("cancel") || t.contains("delete") || t.contains("turn off") || t.contains("remove")) return null
+
+                  val cleaned = t.replace(".", "").replace("a m", "am").replace("p m", "pm")
+                  val m = Regex("(\\d{1,2})(?:[: ](\\d{2}))?\\s*(am|pm)?").find(cleaned) ?: return null
+
+                  var h = m.groupValues[1].toIntOrNull() ?: return null
+                  val min = m.groupValues[2].toIntOrNull() ?: 0
+                  val part = m.groupValues[3]
+                  if (part == "pm" && h < 12) h += 12
+                  if (part == "am" && h == 12) h = 0
+                  if (h < 0 || h > 23 || min < 0 || min > 59) return null
+
+                  val h12 = if (h % 12 == 0) 12 else h % 12
+                  val ap = if (h < 12) "AM" else "PM"
+                  val mm = if (min < 10) "0$min" else "$min"
+
+                  val i = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                      putExtra(AlarmClock.EXTRA_HOUR, h)
+                      putExtra(AlarmClock.EXTRA_MINUTES, min)
+                      putExtra(AlarmClock.EXTRA_MESSAGE, "Morex alarm")
+                      putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  }
+                  return CmdResult("Alarm set for $h12:$mm $ap.", i)
+              }
+
+              private fun navigate(ctx: Context, t: String): CmdResult? {
+                  val nav = Regex("^(please )?(navigate to|directions to|give me directions to|take me to|drive to|how do i get to|how can i get to) (.+)$").find(t)
+                  if (nav != null) {
+                      val place = nav.groupValues[3].trim()
+                      if (place.isNotEmpty()) {
+                          val i = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(place)))
+                          if (ctx.packageManager.getLaunchIntentForPackage("com.google.android.apps.maps") != null) {
+                              i.setPackage("com.google.android.apps.maps")
+                          } else {
+                              i.data = Uri.parse("geo:0,0?q=" + Uri.encode(place))
+                          }
+                          return CmdResult("Getting directions to $place.", i)
+                      }
+                  }
+
+                  val near = Regex("^(find|show me|search for|look for|where is) (.+) (near me|nearby|around me|close to me)$").find(t)
+                  if (near != null) {
+                      val thing = near.groupValues[2].trim()
+                      if (thing.isNotEmpty()) {
+                          val i = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(thing)))
+                          return CmdResult("Showing $thing nearby.", i)
+                      }
+                  }
+                  return null
+              }
+
+              private fun web(t: String): CmdResult? {
+                  val yt1 = Regex("^play (.+) on youtube$").find(t)
+                  val yt2 = Regex("^(search youtube for|search on youtube for|youtube) (.+)$").find(t)
+                  val q: String? = yt1?.groupValues?.get(1) ?: yt2?.groupValues?.get(2)
+                  if (q != null && q.isNotBlank()) {
+                      val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q)))
+                      return CmdResult("Searching YouTube for $q.", i)
+                  }
+
+                  val g = Regex("^(google|search google for|search the web for|search the internet for|search online for) (.+)$").find(t)
+                  if (g != null) {
+                      val query = g.groupValues[2].trim()
+                      if (query.isNotEmpty()) {
+                          val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(query)))
+                          return CmdResult("Searching the web for $query.", i)
+                      }
+                  }
+                  return null
+              }
+
+              private fun settings(t: String): CmdResult? {
+                  val toggles = Regex("^(please )?(turn|switch) (on|off) (the |my )?(.+)$").find(t)
+                  val shows = Regex("^(please )?(open |show |go to )?(the |my )?(.+) settings$").find(t)
+
+                  val topic = toggles?.groupValues?.get(5) ?: shows?.groupValues?.get(4) ?: return null
+
+                  val (label, action) = when {
+                      topic.contains("wifi") || topic.contains("wi-fi") || topic.contains("wi fi") -> "Wi-Fi" to Settings.ACTION_WIFI_SETTINGS
+                      topic.contains("bluetooth") -> "Bluetooth" to Settings.ACTION_BLUETOOTH_SETTINGS
+                      topic.contains("airplane") || topic.contains("flight mode") -> "airplane mode" to Settings.ACTION_AIRPLANE_MODE_SETTINGS
+                      topic.contains("mobile data") || topic.contains("cellular") -> "mobile data" to Settings.ACTION_DATA_ROAMING_SETTINGS
+                      topic.contains("location") || topic.contains("gps") -> "location" to Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                      topic.contains("brightness") || topic.contains("display") -> "display" to Settings.ACTION_DISPLAY_SETTINGS
+                      topic.contains("sound") -> "sound" to Settings.ACTION_SOUND_SETTINGS
+                      topic.contains("battery") -> "battery saver" to Settings.ACTION_BATTERY_SAVER_SETTINGS
+                      else -> return null
+                  }
+
+                  val say = if (toggles != null) {
+                      "Opening $label settings so you can toggle it."
+                  } else {
+                      "Opening $label settings."
+                  }
+                  return CmdResult(say, Intent(action))
+              }
+
+              private fun notes(ctx: Context, raw: String, t: String): CmdResult? {
+                  val prefs = ctx.getSharedPreferences("morex_notes", Context.MODE_PRIVATE)
+
+                  val saveRegex = Regex("^(please )?(take a note|make a note|note down|note that|write down|remember that)[ :,]+(.+)$", RegexOption.IGNORE_CASE)
+                  val save = saveRegex.find(raw.trim().trimEnd('.', '?', '!'))
+                  if (save != null) {
+                      val body = save.groupValues[3].trim()
+                      if (body.isNotEmpty()) {
+                          val list = loadNotes(prefs.getString("list", "[]") ?: "[]")
+                          val item = JSONObject().apply {
+                              put("t", System.currentTimeMillis())
+                              put("n", body)
+                          }
+                          list.put(item)
+                          val trimmed = JSONArray()
+                          val start = if (list.length() > 50) list.length() - 50 else 0
+                          for (k in start until list.length()) {
+                              trimmed.put(list.get(k))
+                          }
+                          prefs.edit().putString("list", trimmed.toString()).apply()
+                          return CmdResult("Noted: $body")
+                      }
+                  }
+
+                  val reads = t == "read my notes" || t == "what are my notes" || t == "show my notes" ||
+                      t == "what notes do i have" || t == "read my notes to me" || t == "read notes"
+                  if (reads) {
+                      val list = loadNotes(prefs.getString("list", "[]") ?: "[]")
+                      if (list.length() == 0) return CmdResult("You have no notes.")
+                      val sb = StringBuilder()
+                      val count = list.length()
+                      sb.append(if (count == 1) "You have 1 note. " else "You have $count notes. Here are the latest. ")
+                      var shown = 0
+                      var k = count - 1
+                      while (k >= 0 && shown < 5) {
+                          val n = list.getJSONObject(k).optString("n", "")
+                          shown++
+                          sb.append("Note ").append(shown).append(": ").append(n).append(". ")
+                          k--
+                      }
+                      return CmdResult(sb.toString().take(500))
+                  }
+
+                  val clears = t == "clear my notes" || t == "delete my notes" || t == "delete all my notes" ||
+                      t == "delete all notes" || t == "clear all notes"
+                  if (clears) {
+                      prefs.edit().putString("list", "[]").apply()
+                      return CmdResult("All your notes are deleted.")
+                  }
+                  return null
+              }
+
+              private fun loadNotes(json: String): JSONArray {
+                  return try {
+                      JSONArray(json)
+                  } catch (_: Exception) {
+                      JSONArray()
+                  }
+              }
+          }
+          EOF
+
+      - name: Write VoiceActivity.kt, morex-native.js, HubBridge.kt, and MainActivity.kt
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/VoiceActivity.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.media.ExifInterface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.ContactsContract
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.UtteranceProgressListener
+          import android.util.Base64
+          import android.view.Gravity
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.core.content.FileProvider
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class VoiceActivity : AppCompatActivity() {
+
+              companion object {
+                  private val history = ArrayList<Pair<String, String>>()
+                  private var lastTouch = 0L
+                  private var lastFullAnswer = ""
+              }
+
+              private val baseUrl = "https://moorex-ai.onrender.com"
+              private val chatUrl = baseUrl + "/api/chat"
+
+              private lateinit var orbView: OrbView
+              private lateinit var label: TextView
+              private var recognizer: SpeechRecognizer? = null
+              private var finished = false
+              private var greet = false
+              private var pendingLaunch: Intent? = null
+              private var lastRaw = ""
+              private var pendingPerms: Array<String> = arrayOf()
+              private var permAsked = false
+              private var photoFile: File? = null
+              private var photoQuestion = ""
+              private var photoRead = false
+
+              private val permLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { onPermResult() }
+
+              private val photoLauncher =
+                  registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> onPhotoTaken(ok) }
+
+              private val seeRegex = Regex(
+                  "^(what (do|can) you see|what am i looking at|what('s| is) (this|that|in front of me)|" +
+                      "describe (this|that|what you see|the picture|the scene|my surroundings)|look at this|take a look|" +
+                      "read (this|that|the text|this to me|this for me|what('s| is) written)|scan this)( please)?$"
+              )
+
+              private val handler = Handler(Looper.getMainLooper())
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private val utteranceListener = object : UtteranceProgressListener() {
+                  override fun onStart(utteranceId: String?) {}
+                  override fun onDone(utteranceId: String?) { spokeDone(utteranceId) }
+                  @Deprecated("Deprecated in Java")
+                  override fun onError(utteranceId: String?) { spokeDone(utteranceId) }
+              }
+
+              private fun spokeDone(id: String?) {
+                  runOnUiThread {
+                      when (id) {
+                          "greet" -> startListening()
+                          "perm" -> {
+                              permAsked = true
+                              permLauncher.launch(pendingPerms)
+                          }
+                          "photo" -> launchCamera()
+                          "open" -> {
+                              val launch = pendingLaunch
+                              pendingLaunch = null
+                              if (launch != null) {
+                                  try { startActivity(launch) } catch (_: Exception) {}
+                              }
+                              finishQuiet()
+                          }
+                          "fail" -> handler.postDelayed({ finishQuiet() }, 5000L)
+                          else -> handler.postDelayed({ finishQuiet() }, 400L)
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      startActivity(Intent(this, MainActivity::class.java))
+                      finish()
+                      return
+                  }
+
+                  greet = intent?.getBooleanExtra("greet", false) == true
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(0x88000000.toInt())
+                      setOnClickListener { finishQuiet() }
+                  }
+
+                  orbView = OrbView(this)
+                  root.addView(orbView, LinearLayout.LayoutParams(dp(180), dp(180)))
+
+                  label = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                      setPadding(dp(32), dp(24), dp(32), 0)
+                  }
+                  root.addView(label, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      LinearLayout.LayoutParams.WRAP_CONTENT
+                  ))
+
+                  setContentView(root)
+                  wakeServer()
+
+                  MorexVoiceEngine.setListener(utteranceListener)
+                  MorexVoiceEngine.ensure(this) {
+                      runOnUiThread { beginSession() }
+                  }
+              }
+
+              private fun wakeServer() {
+                  Thread {
+                      try {
+                          val c = URL(baseUrl + "/api/health").openConnection() as HttpURLConnection
+                          c.connectTimeout = 10000
+                          c.readTimeout = 30000
+                          c.responseCode
+                          c.disconnect()
+                      } catch (_: Exception) {
+                      }
+                  }.start()
+              }
+
+              private fun beginSession() {
+                  if (finished) return
+                  if (greet) {
+                      orbView.mode = 3
+                      label.text = "How can I help you?"
+                      MorexVoiceEngine.speak(this, "How can I help you?", "greet")
+                  } else {
+                      startListening()
+                  }
+              }
+
+              private fun startListening() {
+                  if (finished) return
+                  orbView.mode = 1
+                  label.text = "Listening..."
+
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      sayAndFinish("Speech recognition is not available on this phone.")
+                      return
+                  }
+
+                  recognizer?.destroy()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  recognizer = r
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onError(error: Int) {
+                          if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                              sayAndFinish("Sorry, I did not catch that.")
+                          } else {
+                              sayAndFinish("Microphone error code $error.")
+                          }
+                      }
+                      override fun onResults(results: Bundle?) {
+                          val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          if (text.isBlank()) {
+                              sayAndFinish("Sorry, I did not catch that.")
+                          } else if (!handleLocalCommand(text)) {
+                              ask(text)
+                          }
+                      }
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+                  })
+
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                      putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                  }
+                  r.startListening(i)
+              }
+
+              private fun handleLocalCommand(raw: String): Boolean {
+                  val t = raw.lowercase(Locale.US).trim().trimEnd('.', '?', '!').trim()
+                  label.text = raw
+
+                  if (Regex("^(forget (this|our|the) (conversation|chat)|clear (the )?(history|conversation|chat)|start over|new chat|reset( the)? conversation)$").containsMatchIn(t)) {
+                      history.clear()
+                      lastFullAnswer = ""
+                      sayAndFinish("Okay, I have cleared our conversation.")
+                      return true
+                  }
+
+                  if (lastFullAnswer.isNotBlank() &&
+                      Regex("^(tell me more|more|go on|continue|say more|read (it|that|the full answer|the whole thing)( to me)?)$").containsMatchIn(t)
+                  ) {
+                      val full = cleanForSpeech(lastFullAnswer)
+                      orbView.mode = 3
+                      label.text = full
+                      MorexVoiceEngine.speak(this, full.take(900), "end")
+                      return true
+                  }
+
+                  if (seeRegex.containsMatchIn(t)) {
+                      return startVision(raw, t.startsWith("read") || t.startsWith("scan"))
+                  }
+
+                  val timeRegex = Regex("^(what('s| is) the (current )?time|what time is it|tell me the time|current time)( now| please)?$")
+                  if (timeRegex.containsMatchIn(t)) {
+                      val now = SimpleDateFormat("h:mm a", Locale.US).format(Date())
+                      sayAndFinish("It is $now.")
+                      return true
+                  }
+
+                  val dateRegex = Regex("^(what('s| is) (the date|today's date|today)|what day is it|tell me the date)( today| please)?$")
+                  if (dateRegex.containsMatchIn(t)) {
+                      val day = SimpleDateFormat("EEEE, MMMM d", Locale.US).format(Date())
+                      sayAndFinish("Today is $day.")
+                      return true
+                  }
+
+                  val dc = DeviceCommands.handle(this, raw)
+                  if (dc != null) {
+                      runResult(dc)
+                      return true
+                  }
+
+                  val openMatch = Regex("^(please )?(open|launch)( up)? (.+)$").find(t)
+                  if (openMatch != null) {
+                      val spoken = openMatch.groupValues[4]
+                      val found = findApp(spoken)
+                      if (found != null) {
+                          pendingLaunch = found.second
+                          orbView.mode = 3
+                          label.text = "Opening " + found.first
+                          MorexVoiceEngine.speak(this, "Opening " + found.first + ".", "open")
+                          return true
+                      }
+                      if (spoken.trim().split(" ").size <= 3) {
+                          sayAndFinish("Sorry, I could not find an app called $spoken.")
+                          return true
+                      }
+                  }
+
+                  return handleContactCommand(raw)
+              }
+
+              private fun runResult(r: CmdResult) {
+                  orbView.mode = 3
+                  label.text = r.say
+                  val l = r.launch
+                  if (l != null) {
+                      l.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      pendingLaunch = l
+                      MorexVoiceEngine.speak(this, r.say, "open")
+                  } else {
+                      MorexVoiceEngine.speak(this, r.say, "end")
+                  }
+              }
+
+              private fun askPermissions(raw: String, perms: Array<String>, say: String): Boolean {
+                  lastRaw = raw
+                  orbView.mode = 3
+                  if (permAsked) {
+                      label.text = "I need that permission first."
+                      sayAndFinish("I need that permission first. Please allow it in settings under Apps, MOOREX AI, Permissions.")
+                      return true
+                  }
+                  pendingPerms = perms
+                  label.text = say
+                  MorexVoiceEngine.speak(this, say, "perm")
+                  return true
+              }
+
+              private fun onPermResult() {
+                  if (finished) return
+                  val r = lastRaw
+                  if (r.isBlank()) {
+                      finishQuiet()
+                      return
+                  }
+                  if (!handleLocalCommand(r)) {
+                      ask(r)
+                  }
+              }
+
+              private fun startVision(raw: String, read: Boolean): Boolean {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      return askPermissions(raw, arrayOf(Manifest.permission.CAMERA), "I need permission to use the camera.")
+                  }
+                  photoRead = read
+                  photoQuestion = raw
+                  orbView.mode = 3
+                  label.text = "Take a photo and I will tell you what I see."
+                  MorexVoiceEngine.speak(this, "Take a photo and I will tell you what I see.", "photo")
+                  return true
+              }
+
+              private fun launchCamera() {
+                  try {
+                      val dir = File(cacheDir, "photos").apply { mkdirs() }
+                      val file = File.createTempFile("look", ".jpg", dir)
+                      photoFile = file
+                      val uri = FileProvider.getUriForFile(this, packageName + ".fileprovider", file)
+                      photoLauncher.launch(uri)
+                  } catch (_: Exception) {
+                      sayAndFinish("Sorry, I could not open the camera.")
+                  }
+              }
+
+              private fun onPhotoTaken(ok: Boolean) {
+                  if (finished) return
+                  val file = photoFile
+                  if (!ok || file == null || file.length() == 0L) {
+                      sayAndFinish("No photo was taken.")
+                      return
+                  }
+                  orbView.mode = 2
+                  label.text = "Looking..."
+                  val read = photoRead
+                  Thread {
+                      val b64 = encodePhoto(file)
+                      runOnUiThread {
+                          if (b64 == null) {
+                              sayAndFinish("Sorry, I could not read that photo.")
+                          } else {
+                              val q = if (read) {
+                                  "Read the text you can see in this picture aloud, in the order it appears. Keep it short."
+                              } else {
+                                  "In two or three short sentences, say what you see in this picture, including any important text."
+                              }
+                              ask(q, b64, read)
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun encodePhoto(file: File): String? {
+                  return try {
+                      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                      BitmapFactory.decodeFile(file.absolutePath, bounds)
+                      var sample = 1
+                      val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                      while (longest / sample > 1600) {
+                          sample *= 2
+                      }
+                      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                      val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+
+                      val exif = ExifInterface(file.absolutePath)
+                      val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                      val degrees = when (orientation) {
+                          ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                          ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                          ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                          else -> 0f
+                      }
+                      var out: Bitmap = bmp
+                      if (degrees != 0f) {
+                          val m = Matrix().apply { postRotate(degrees) }
+                          out = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                      }
+
+                      val bos = ByteArrayOutputStream()
+                      out.compress(Bitmap.CompressFormat.JPEG, 80, bos)
+                      Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private val callPrefixes = listOf("call up ", "call ", "dial ", "ring ")
+              private val smsPrefixes = listOf(
+                  "send a text message to ", "send a text to ", "send an sms to ", "send a message to ",
+                  "send message to ", "send sms to ", "send text to ", "text message ", "message ", "text ", "sms "
+              )
+              private val whatsappPrefixes = listOf(
+                  "send a whatsapp message to ", "send whatsapp message to ", "send a whatsapp to ",
+                  "send whatsapp to ", "whatsapp message ", "whatsapp "
+              )
+
+              private fun hasContactsPermission(): Boolean {
+                  return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+              }
+
+              private fun askContactsPermission(raw: String): Boolean {
+                  return askPermissions(
+                      raw,
+                      arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE),
+                      "I need permission to use your contacts."
+                  )
+              }
+
+              private fun handleContactCommand(raw: String): Boolean {
+                  var s = raw.trim()
+                  if (s.lowercase(Locale.US).startsWith("please ")) {
+                      s = s.substring(7).trim()
+                  }
+                  val lower = s.lowercase(Locale.US)
+                  val source = if (lower.length == s.length) s else lower
+
+                  for (p in whatsappPrefixes) {
+                      if (lower.startsWith(p)) return messageTo(source.substring(p.length), true, raw)
+                  }
+                  for (p in callPrefixes) {
+                      if (lower.startsWith(p)) return callTo(source.substring(p.length).trim(), raw)
+                  }
+                  for (p in smsPrefixes) {
+                      if (lower.startsWith(p)) return messageTo(source.substring(p.length), false, raw)
+                  }
+                  return false
+              }
+
+              private fun callTo(who: String, raw: String): Boolean {
+                  if (who.isBlank()) return false
+                  var name = who
+                  var dialNumber: String? = numberFrom(who)
+
+                  if (dialNumber == null) {
+                      if (!hasContactsPermission()) return askContactsPermission(raw)
+                      val found = findContact(who, false)
+                      if (found == null) {
+                          if (who.trim().split(" ").size <= 3) {
+                              sayAndFinish("Sorry, I could not find $who in your contacts.")
+                              return true
+                          }
+                          return false
+                      }
+                      name = found.first
+                      dialNumber = found.second
+                  }
+
+                  val canCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                  val i = Intent(if (canCall) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(dialNumber)))
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  pendingLaunch = i
+
+                  orbView.mode = 3
+                  label.text = (if (canCall) "Calling " else "Dialing ") + name
+                  MorexVoiceEngine.speak(this, (if (canCall) "Calling " else "Opening the dialer for ") + name + ".", "open")
+                  return true
+              }
+
+              private fun messageTo(rest: String, whatsapp: Boolean, raw: String): Boolean {
+                  val tokens = rest.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                  if (tokens.isEmpty()) return false
+
+                  var name = ""
+                  var number: String? = null
+                  var used = 0
+
+                  val typed = numberFrom(tokens[0])
+                  if (typed != null) {
+                      number = typed
+                      name = typed
+                      used = 1
+                  } else {
+                      if (!hasContactsPermission()) return askContactsPermission(raw)
+                      var k = minOf(tokens.size, 3)
+                      while (k >= 1) {
+                          val found = findContact(tokens.take(k).joinToString(" "), true)
+                          if (found != null) {
+                              name = found.first
+                              number = found.second
+                              used = k
+                              break
+                          }
+                          k--
+                      }
+                  }
+
+                  val num = number ?: return false
+
+                  var body = tokens.drop(used).joinToString(" ")
+                  body = body.replace(Regex("^(saying|that says|that|says|and say|say|:)\\s+", RegexOption.IGNORE_CASE), "").trim()
+
+                  val i = if (whatsapp) {
+                      Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + whatsappNumber(num) + "?text=" + Uri.encode(body))).apply {
+                          if (packageManager.getLaunchIntentForPackage("com.whatsapp") != null) {
+                              setPackage("com.whatsapp")
+                          }
+                      }
+                  } else {
+                      Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(num))).apply {
+                          putExtra("sms_body", body)
+                      }
+                  }
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  pendingLaunch = i
+
+                  orbView.mode = 3
+                  if (body.isBlank()) {
+                      label.text = "Message to " + name
+                      MorexVoiceEngine.speak(this, "Opening a message to " + name + ".", "open")
+                  } else {
+                      label.text = "Message to " + name + ":\n" + body
+                      MorexVoiceEngine.speak(this, "Message ready for " + name + ". Tap send to send it.", "open")
+                  }
+                  return true
+              }
+
+              private fun whatsappNumber(num: String): String {
+                  val digits = num.filter { it.isDigit() }
+                  if (num.trim().startsWith("+")) return digits
+                  if (digits.startsWith("0")) return "234" + digits.substring(1)
+                  return digits
+              }
+
+              private fun numberFrom(spoken: String): String? {
+                  val words = mapOf(
+                      "zero" to "0", "oh" to "0", "one" to "1", "two" to "2", "three" to "3", "four" to "4",
+                      "five" to "5", "six" to "6", "seven" to "7", "eight" to "8", "nine" to "9"
+                  )
+                  val sb = StringBuilder()
+                  for (tok in spoken.lowercase(Locale.US).split(Regex("[\\s,.\\-()]+"))) {
+                      if (tok.isEmpty()) continue
+                      val w = words[tok]
+                      if (w != null) {
+                          sb.append(w)
+                      } else if (tok.all { it.isDigit() || it == '+' }) {
+                          sb.append(tok)
+                      } else {
+                          return null
+                      }
+                  }
+                  val result = sb.toString()
+                  return if (result.count { it.isDigit() } >= 7) result else null
+              }
+
+              private fun findContact(spoken: String, strict: Boolean): Pair<String, String>? {
+                  val target = spoken.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                  if (target.length < 2) return null
+
+                  val phoneUri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+                  val projection = arrayOf(
+                      ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                      ContactsContract.CommonDataKinds.Phone.NUMBER
+                  )
+
+                  var bestName: String? = null
+                  var bestNumber: String? = null
+                  var bestScore = 0
+                  var bestLen = 0
+
+                  try {
+                      contentResolver.query(phoneUri, projection, null, null, null)?.use { c ->
+                          val ni = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                          val pi = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                          while (c.moveToNext()) {
+                              val name = c.getString(ni)
+                              val number = c.getString(pi)
+                              if (name == null || number == null) continue
+
+                              val lowerName = name.lowercase(Locale.US)
+                              val key = lowerName.replace(Regex("[^a-z0-9]"), "")
+                              if (key.isEmpty()) continue
+                              val words = lowerName.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+
+                              val score = when {
+                                  key == target -> 4
+                                  key.startsWith(target) || words.contains(target) -> 3
+                                  !strict && target.length >= 3 && key.contains(target) -> 2
+                                  else -> 0
+                              }
+                              if (score == 0) continue
+
+                              if (score > bestScore || (score == bestScore && key.length < bestLen)) {
+                                  bestScore = score
+                                  bestLen = key.length
+                                  bestName = name
+                                  bestNumber = number.replace(Regex("[^0-9+]"), "")
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
+
+                  val n = bestName
+                  val num = bestNumber
+                  if (n == null || num == null || num.isEmpty()) return null
+                  return Pair(n, num)
+              }
+
+              private fun findApp(spoken: String): Pair<String, Intent>? {
+                  val cleaned = spoken.replace(Regex("\\b(the|app|application|please)\\b"), " ")
+                  val target = cleaned.replace(Regex("[^a-z0-9]"), "")
+                  if (target.length < 2) return null
+
+                  val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = packageManager.queryIntentActivities(main, 0)
+
+                  var bestName: String? = null
+                  var bestIntent: Intent? = null
+                  var bestScore = 0
+                  var bestLen = 0
+
+                  for (ri in apps) {
+                      val pkg = ri.activityInfo.packageName
+                      val name = ri.loadLabel(packageManager).toString()
+                      val key = name.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                      if (key.isEmpty()) continue
+
+                      val score = when {
+                          key == target -> 4
+                          key.startsWith(target) -> 3
+                          target.length >= 4 && key.contains(target) -> 2
+                          key.length >= 4 && target.contains(key) -> 1
+                          else -> 0
+                      }
+                      if (score == 0) continue
+
+                      val launch = packageManager.getLaunchIntentForPackage(pkg) ?: continue
+                      if (score > bestScore || (score == bestScore && key.length < bestLen)) {
+                          bestScore = score
+                          bestLen = key.length
+                          bestName = name
+                          bestIntent = launch
+                      }
+                  }
+
+                  val n = bestName
+                  val li = bestIntent
+                  if (n == null || li == null) return null
+                  li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  return Pair(n, li)
+              }
+
+              private fun ask(question: String, image: String? = null, full: Boolean = false) {
+                  orbView.mode = 2
+                  label.text = if (image != null) "Looking at the picture..." else question + "\n\nThinking..."
+
+                  handler.postDelayed({
+                      if (!finished && orbView.mode == 2) {
+                          label.text = "Waking Morex up, please wait..."
+                      }
+                  }, 7000L)
+
+                  val now = System.currentTimeMillis()
+                  if (now - lastTouch > 600000L) {
+                      history.clear()
+                  }
+                  val past = ArrayList(history.takeLast(8))
+                  val asked = if (image != null) photoQuestion else question
+
+                  Thread {
+                      var result: String? = null
+                      var note = ""
+                      try {
+                          val messages = JSONArray()
+                          for (p in past) {
+                              messages.put(JSONObject().put("role", p.first).put("content", p.second))
+                          }
+                          messages.put(JSONObject().put("role", "user").put("content", question))
+                          val body = JSONObject().put("messages", messages).put("language", "English")
+                          if (image != null) {
+                              val att = JSONObject().put("name", "photo.jpg").put("mime", "image/jpeg").put("data", image)
+                              body.put("attachments", JSONArray().put(att))
+                          }
+
+                          val conn = (URL(chatUrl).openConnection() as HttpURLConnection).apply {
+                              requestMethod = "POST"
+                              connectTimeout = 15000
+                              readTimeout = 45000
+                              doOutput = true
+                              setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                          }
+                          conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                          val code = conn.responseCode
+                          if (code in 200..299) {
+                              val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                              val answer = JSONObject(text).optString("answer", "")
+                              if (answer.isBlank()) {
+                                  note = "Empty answer"
+                              } else {
+                                  result = answer
+                              }
+                          } else {
+                              val errText = try {
+                                  conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                              } catch (_: Exception) {
+                                  ""
+                              }
+                              val msg = try { JSONObject(errText).optString("error", "") } catch (_: Exception) { "" }
+                              note = "HTTP " + code + (if (msg.isNotBlank()) ": " + msg.take(80) else "")
+                          }
+                          conn.disconnect()
+                      } catch (e: Exception) {
+                          note = e.javaClass.simpleName + (if (e.message.isNullOrBlank()) "" else ": " + (e.message ?: "").take(50))
+                      }
+                      runOnUiThread { handleAnswer(result, note, image != null, full, asked) }
+                  }.start()
+              }
+
+              private fun handleAnswer(answer: String?, note: String, vision: Boolean, full: Boolean, asked: String) {
+                  if (finished) return
+                  if (answer == null) {
+                      orbView.mode = 3
+                      val msg = if (note.isNotBlank()) "Server unavailable ($note)." else "Server unavailable."
+                      label.text = msg
+                      MorexVoiceEngine.speak(this, "Sorry, I could not reach Morex.", "fail")
+                      return
+                  }
+
+                  history.add(Pair("user", asked))
+                  history.add(Pair("assistant", answer.take(700)))
+                  while (history.size > 12) {
+                      history.removeAt(0)
+                  }
+                  lastTouch = System.currentTimeMillis()
+                  lastFullAnswer = answer
+
+                  orbView.mode = 3
+                  if (full) {
+                      val spoken = cleanForSpeech(answer).take(900)
+                      label.text = spoken
+                      MorexVoiceEngine.speak(this, spoken, "answer")
+                  } else {
+                      val summary = summarize(answer)
+                      label.text = summary
+                      MorexVoiceEngine.speak(this, if (vision) summary else summary + " For more information, go to Morex.", "answer")
+                  }
+              }
+
+              private fun cleanForSpeech(raw: String): String {
+                  return raw.replace(Regex("[*#`_>]+"), " ").replace(Regex("\\s+"), " ").trim()
+              }
+
+              private fun summarize(raw: String): String {
+                  var t = cleanForSpeech(raw)
+                  val parts = Regex("(?<=[.!?])\\s+").split(t)
+                  t = parts.take(2).joinToString(" ")
+                  if (t.length > 260) {
+                      t = t.substring(0, 260).trimEnd() + "..."
+                  }
+                  return t
+              }
+
+              private fun sayAndFinish(text: String) {
+                  if (finished) return
+                  orbView.mode = 3
+                  label.text = text
+                  MorexVoiceEngine.speak(this, text, "end")
+              }
+
+              private fun finishQuiet() {
+                  if (finished) return
+                  finished = true
+                  finish()
+              }
+
+              private fun pingHub(action: String) {
+                  val i = Intent(this, HubKeepAliveService::class.java).setAction(action)
+                  try { ContextCompat.startForegroundService(this, i) } catch (_: Exception) {}
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  pingHub(HubKeepAliveService.ACTION_ORB_HIDE)
+              }
+
+              override fun onPause() {
+                  pingHub(HubKeepAliveService.ACTION_ORB_SHOW)
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  finished = true
+                  handler.removeCallbacksAndMessages(null)
+                  MorexVoiceEngine.setListener(null)
+                  try { recognizer?.destroy() } catch (_: Exception) {}
+                  try { photoFile?.delete() } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/assets/morex-native.js <<'EOF'
+          (function () {
+            "use strict";
+            if (window.__morexShim) return;
+            window.__morexShim = true;
+
+            function N() { return window.MorexNative; }
+            var utterances = {};
+            var seq = 0;
+            var activeRec = null;
+
+            function define(name, value) {
+              try {
+                Object.defineProperty(window, name, { value: value, configurable: true, writable: true });
+              } catch (e) {
+                try { window[name] = value; } catch (e2) {}
+              }
+            }
+
+            function NativeUtterance(text) {
+              this.text = String(text == null ? "" : text);
+              this.lang = "en-US";
+              this.rate = 1;
+              this.pitch = 1;
+              this.volume = 1;
+              this.voice = null;
+              this.onstart = null;
+              this.onend = null;
+              this.onerror = null;
+            }
+
+            var phoneVoice = { name: "Phone voice", voiceURI: "morex-native-voice", lang: "en-US", localService: true, default: true };
+
+            var synth = {
+              speaking: false,
+              pending: false,
+              paused: false,
+              onvoiceschanged: null,
+              getVoices: function () { return [phoneVoice]; },
+              speak: function (u) {
+                seq += 1;
+                var id = "u" + seq;
+                utterances[id] = u;
+                try {
+                  N().speak(u.text, Number(u.rate) || 1, Number(u.pitch) || 1, id);
+                } catch (e) {
+                  delete utterances[id];
+                  if (u.onerror) u.onerror({ error: "synthesis-failed" });
+                }
+              },
+              cancel: function () {
+                utterances = {};
+                synth.speaking = false;
+                try { N().stopSpeaking(); } catch (e) {}
+              },
+              pause: function () {},
+              resume: function () {},
+              addEventListener: function () {},
+              removeEventListener: function () {}
+            };
+
+            function NativeRecognition() {
+              this.lang = "en-US";
+              this.continuous = false;
+              this.interimResults = false;
+              this.maxAlternatives = 1;
+              this.onstart = null;
+              this.onresult = null;
+              this.onerror = null;
+              this.onend = null;
+            }
+            NativeRecognition.prototype.start = function () {
+              activeRec = this;
+              try { N().startListening(String(this.lang || "en-US")); } catch (e) {}
+            };
+            NativeRecognition.prototype.stop = function () {
+              try { N().stopListening(); } catch (e) {}
+            };
+            NativeRecognition.prototype.abort = function () {
+              try { N().cancelListening(); } catch (e) {}
+            };
+
+            window.__morexNative = {
+              ttsStart: function (id) {
+                var u = utterances[id];
+                if (u) { synth.speaking = true; if (u.onstart) u.onstart({}); }
+              },
+              ttsDone: function (id) {
+                var u = utterances[id];
+                if (u) { delete utterances[id]; synth.speaking = false; if (u.onend) u.onend({}); }
+              },
+              ttsError: function (id) {
+                var u = utterances[id];
+                if (u) { delete utterances[id]; synth.speaking = false; if (u.onerror) u.onerror({ error: "synthesis-failed" }); }
+              },
+              recStart: function () { if (activeRec && activeRec.onstart) activeRec.onstart({}); },
+              recResult: function (text, isFinal) {
+                var rec = activeRec;
+                if (!rec || !rec.onresult) return;
+                var result = [{ transcript: String(text), confidence: 0.9 }];
+                result.isFinal = !!isFinal;
+                rec.onresult({ resultIndex: 0, results: [result] });
+              },
+              recError: function (code) { if (activeRec && activeRec.onerror) activeRec.onerror({ error: String(code) }); },
+              recEnd: function () { var rec = activeRec; activeRec = null; if (rec && rec.onend) rec.onend({}); },
+              injectIncomingQuery: function (text) {
+                var clean = String(text || "").trim();
+                if (!clean) return;
+                var input = document.querySelector("textarea, input[type='text']");
+                if (input) {
+                  input.value = clean;
+                  input.dispatchEvent(new Event("input", { bubbles: true }));
+                }
+              },
+              appVisible: function () {}
+            };
+
+            define("SpeechSynthesisUtterance", NativeUtterance);
+            define("speechSynthesis", synth);
+            define("SpeechRecognition", NativeRecognition);
+            define("webkitSpeechRecognition", NativeRecognition);
+          })();
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/HubBridge.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import androidx.core.content.ContextCompat
+          import org.json.JSONObject
+
+          class HubBridge(private val activity: MainActivity, private val web: WebView) {
+
+              private var recognizer: SpeechRecognizer? = null
+              private var listening = false
+              private var directCallback: ((String) -> Unit)? = null
+
+              init {
+                  MorexVoiceEngine.ensure(activity)
+              }
+
+              private fun js(call: String) {
+                  web.post {
+                      web.evaluateJavascript("window.__morexNative && window.__morexNative." + call, null)
+                  }
+              }
+
+              private fun quote(text: String): String = JSONObject.quote(text)
+
+              private val recognitionListener = object : RecognitionListener {
+                  override fun onReadyForSpeech(params: Bundle?) { listening = true; js("recStart()") }
+                  override fun onBeginningOfSpeech() {}
+                  override fun onRmsChanged(rmsdB: Float) {}
+                  override fun onBufferReceived(buffer: ByteArray?) {}
+                  override fun onEndOfSpeech() {}
+                  override fun onError(error: Int) { listening = false; directCallback = null; js("recError(" + quote("no-speech") + ")"); js("recEnd()") }
+                  override fun onResults(results: Bundle?) {
+                      listening = false
+                      val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                      val cb = directCallback
+                      if (cb != null) {
+                          directCallback = null
+                          if (text.isNotBlank()) cb(text)
+                      } else {
+                          if (text.isNotBlank()) js("recResult(" + quote(text) + ",true)")
+                          js("recEnd()")
+                      }
+                  }
+                  override fun onPartialResults(partialResults: Bundle?) {}
+                  override fun onEvent(eventType: Int, params: Bundle?) {}
+              }
+
+              fun listenOnce(lang: String, callback: (String) -> Unit) {
+                  directCallback = callback
+                  startListening(lang)
+              }
+
+              fun receiveOrbQuery(query: String) {
+                  val clean = query.trim()
+                  if (clean.isNotEmpty()) js("injectIncomingQuery(" + quote(clean) + ")")
+              }
+
+              @JavascriptInterface
+              fun speak(text: String, rate: Double, pitch: Double, id: String) {
+                  activity.runOnUiThread {
+                      MorexVoiceEngine.speak(
+                          activity,
+                          text,
+                          utteranceId = id,
+                          queueMode = TextToSpeech.QUEUE_FLUSH,
+                          rate = rate.toFloat(),
+                          pitch = pitch.toFloat()
+                      )
+                  }
+              }
+
+              @JavascriptInterface
+              fun stopSpeaking() {
+                  activity.runOnUiThread { MorexVoiceEngine.stop() }
+              }
+
+              @JavascriptInterface
+              fun startListening(lang: String) {
+                  activity.runOnUiThread {
+                      if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          activity.requestMic()
+                          return@runOnUiThread
+                      }
+                      if (listening) recognizer?.cancel()
+                      if (recognizer == null) {
+                          recognizer = SpeechRecognizer.createSpeechRecognizer(activity).apply {
+                              setRecognitionListener(recognitionListener)
+                          }
+                      }
+                      val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (lang.isBlank()) "en-US" else lang)
+                          putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.packageName)
+                      }
+                      listening = true
+                      recognizer?.startListening(intent)
+                  }
+              }
+
+              @JavascriptInterface
+              fun stopListening() { activity.runOnUiThread { recognizer?.stopListening() } }
+
+              @JavascriptInterface
+              fun cancelListening() { activity.runOnUiThread { recognizer?.cancel(); listening = false; js("recEnd()") } }
+
+              fun destroy() {
+                  recognizer?.destroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/MainActivity.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.webkit.PermissionRequest
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceError
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.webkit.WebViewCompat
+          import androidx.webkit.WebViewFeature
+
+          class MainActivity : AppCompatActivity() {
+
+              private val homeUrl = "https://moorex-ai.onrender.com/more.html"
+              private val homeHost = "moorex-ai.onrender.com"
+
+              private lateinit var web: WebView
+              private var bridge: HubBridge? = null
+              private var shimText: String = ""
+              private var shimAtStart = false
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+              private val fileChooserLauncher =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                      val cb = filePathCallback
+                      filePathCallback = null
+                      if (cb != null) {
+                          cb.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data))
+                      }
+                  }
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+
+              fun requestMic() {
+                  permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val svc = Intent(this, HubKeepAliveService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      startForegroundService(svc)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      startService(svc)
+                  }
+
+                  web = WebView(this).apply {
+                      setBackgroundColor(Color.parseColor("#050914"))
+                  }
+                  setContentView(web)
+
+                  web.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      allowFileAccess = false
+                      mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                  }
+
+                  val hubBridge = HubBridge(this, web)
+                  bridge = hubBridge
+                  web.addJavascriptInterface(hubBridge, "MorexNative")
+
+                  shimText = try {
+                      assets.open("morex-native.js").bufferedReader().use { it.readText() }
+                  } catch (_: Exception) { "" }
+
+                  if (shimText.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                      WebViewCompat.addDocumentStartJavaScript(web, shimText, setOf("https://moorex-ai.onrender.com"))
+                      shimAtStart = true
+                  }
+
+                  web.webViewClient = object : WebViewClient() {
+                      override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                          super.onPageStarted(view, url, favicon)
+                          if (!shimAtStart && shimText.isNotEmpty()) view.evaluateJavascript(shimText, null)
+                      }
+
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          if (request.url.host == homeHost) return false
+                          try { startActivity(Intent(Intent.ACTION_VIEW, request.url)) } catch (_: Exception) {}
+                          return true
+                      }
+
+                      override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                          if (request.isForMainFrame) {
+                              view.loadDataWithBaseURL(
+                                  null,
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.0 Offline</h2><p><a style='color:#2EE6A8' href='$homeUrl'>Tap to reload</a></p></body></html>",
+                                  "text/html", "utf-8", null
+                              )
+                          }
+                      }
+                  }
+
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onPermissionRequest(request: PermissionRequest) {
+                          runOnUiThread { request.grant(request.resources) }
+                      }
+
+                      override fun onShowFileChooser(
+                          webView: WebView?,
+                          callback: ValueCallback<Array<Uri>>?,
+                          params: WebChromeClient.FileChooserParams?
+                      ): Boolean {
+                          if (callback == null || params == null) return false
+                          filePathCallback?.onReceiveValue(null)
+                          filePathCallback = callback
+                          try {
+                              fileChooserLauncher.launch(params.createIntent())
+                          } catch (_: Exception) {
+                              filePathCallback = null
+                              callback.onReceiveValue(null)
+                          }
+                          return true
+                      }
+                  }
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (web.canGoBack()) web.goBack()
+                          else {
+                              isEnabled = false
+                              onBackPressedDispatcher.onBackPressed()
+                          }
+                      }
+                  })
+
+                  val initialQuery = intent?.getStringExtra("voice_query")?.trim().orEmpty()
+                  val targetUrl = if (initialQuery.isNotEmpty()) {
+                      "$homeUrl?voice_query=" + Uri.encode(initialQuery)
+                  } else {
+                      homeUrl
+                  }
+                  web.loadUrl(targetUrl)
+                  requestMic()
+                  handleIncomingOrbIntent(intent)
+                  handleListenIntent(intent)
+              }
+
+              private fun pingHub(action: String) {
+                  val i = Intent(this, HubKeepAliveService::class.java).setAction(action)
+                  try { ContextCompat.startForegroundService(this, i) } catch (_: Exception) {}
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                  if (micOk && !Settings.canDrawOverlays(this)) {
+                      val prefs = getSharedPreferences("morex_orb", MODE_PRIVATE)
+                      val lastPrompt = prefs.getLong("last_overlay_prompt", 0L)
+                      if (System.currentTimeMillis() - lastPrompt > 120000L) {
+                          prefs.edit().putLong("last_overlay_prompt", System.currentTimeMillis()).apply()
+                          try {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
+                          } catch (_: Exception) {}
+                      }
+                  }
+                  pingHub(HubKeepAliveService.ACTION_ORB_HIDE)
+              }
+
+              override fun onPause() {
+                  pingHub(HubKeepAliveService.ACTION_ORB_SHOW)
+                  super.onPause()
+              }
+
+              private fun handleListenIntent(intent: Intent?) {
+                  if (intent?.getBooleanExtra("orb_listen", false) != true) return
+                  intent?.removeExtra("orb_listen")
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      requestMic()
+                      return
+                  }
+                  web.postDelayed({
+                      bridge?.listenOnce("en-US") { text ->
+                          runOnUiThread {
+                              web.loadUrl(homeUrl + "?voice_query=" + Uri.encode(text))
+                          }
+                      }
+                  }, 600L)
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  handleIncomingOrbIntent(intent)
+                  handleListenIntent(intent)
+              }
+
+              private fun handleIncomingOrbIntent(intent: Intent?) {
+                  val query = intent?.getStringExtra("voice_query")?.trim().orEmpty()
+                  if (query.isNotEmpty()) {
+                      intent?.removeExtra("voice_query")
+                      web.postDelayed({ bridge?.receiveOrbQuery(query) }, 600L)
+                  }
+              }
+
+              override fun onDestroy() {
+                  bridge?.destroy()
+                  web.destroy()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build MOOREX Hub APK v3.0
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload MOOREX Hub v3.0 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MOOREX-Hub-v3.0-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish Release v3.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.0.apk
+          gh release create "hub-v3-0-${{ github.run_number }}" MOOREX-Hub-v3.0.apk \
+            --title "MOOREX Hub APK v3.0 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.0: unified MorexVoiceEngine TTS, built-in offline knowledge base, safer foreground service and overlay handling, conversation memory, camera vision/OCR, alarms and timers, maps, notes, flashlight, volume, battery, settings shortcuts, calling, messaging, app launching, and floating orb."
