@@ -109,6 +109,7 @@ jobs:
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("androidx.webkit:webkit:1.11.0")
+              implementation("androidx.exifinterface:exifinterface:1.3.7")
           }
           EOF
 
@@ -408,6 +409,7 @@ jobs:
 
           import android.app.Notification
           import android.app.RemoteInput
+          import android.content.Context
           import android.content.Intent
           import android.os.Bundle
           import android.service.notification.NotificationListenerService
@@ -481,7 +483,7 @@ jobs:
               }
 
               companion object {
-                  fun readLatest(ctx: android.content.Context): String {
+                  fun readLatest(): String {
                       val msg = IncomingMessageStore.latest
                           ?: return "There are no recent SMS or WhatsApp messages."
                       return if (msg.body.isBlank()) {
@@ -491,7 +493,7 @@ jobs:
                       }
                   }
 
-                  fun sendVoiceReply(ctx: android.content.Context, replyText: String): String {
+                  fun sendVoiceReply(ctx: Context, replyText: String): String {
                       val clean = replyText.trim()
                       if (clean.isBlank()) return "Please say what you want to reply."
 
@@ -508,7 +510,7 @@ jobs:
                                   bundle.putCharSequence(ri.resultKey, clean)
                               }
                               RemoteInput.addResultsToIntent(inputs, fillIntent, bundle)
-                              act.actionIntent.send(ctx, 0, fillIntent)
+                              act.actionIntent.send(ctx, 0, fillIntent, null, null)
                               "Replied to ${msg.sender} on ${msg.appLabel}: $clean."
                           } catch (_: Exception) {
                               "Could not send quick reply directly to ${msg.sender}."
@@ -1214,7 +1216,7 @@ jobs:
                   }
 
                   if (MorexNotificationListener.matchesReadCommand(t)) {
-                      return CmdResult(MorexNotificationListener.readLatest(ctx))
+                      return CmdResult(MorexNotificationListener.readLatest())
                   }
                   return null
               }
@@ -1514,7 +1516,6 @@ jobs:
           import android.graphics.BitmapFactory
           import android.graphics.Color
           import android.graphics.Matrix
-          import android.media.ExifInterface
           import android.net.Uri
           import android.os.Bundle
           import android.os.Handler
@@ -1532,6 +1533,7 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.content.ContextCompat
           import androidx.core.content.FileProvider
+          import androidx.exifinterface.media.ExifInterface
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.ByteArrayOutputStream
@@ -2743,7 +2745,7 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
                   if (micOk && !Settings.canDrawOverlays(this)) {
                       val prefs = getSharedPreferences("morex_orb", MODE_PRIVATE)
                       val lastPrompt = prefs.getLong("last_overlay_prompt", 0L)
