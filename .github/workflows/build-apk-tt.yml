@@ -656,7 +656,14 @@ jobs:
 
               private val running = AtomicBoolean(false)
               private var worker: Thread? = null
-              private var lastTriggeredAt = 0L
+
+              // Tuning
+              private val minClapPeak = 20000        // a clap must be at least this loud (max is 32767)
+              private val loudnessRatio = 6.0        // and this many times louder than the room noise
+              private val clapDebounceMs = 150L      // one clap lasts several audio chunks, count it once
+              private val maxGapBetweenClapsMs = 1000L
+              private val clapsNeeded = 3
+              private val ignoreAfterTriggerMs = 15000L  // ignore the mic while Morex is talking (prevents self-trigger loop)
 
               @SuppressLint("MissingPermission")
               fun start() {
@@ -685,7 +692,7 @@ jobs:
                               sampleRate,
                               AudioFormat.CHANNEL_IN_MONO,
                               AudioFormat.ENCODING_PCM_16BIT,
-                              minBuf * 2
+                              maxOf(minBuf * 2, 4096)
                           )
                           recorder = rec
                           if (rec.state != AudioRecord.STATE_INITIALIZED) {
@@ -694,9 +701,11 @@ jobs:
                           }
                           rec.startRecording()
 
-                          val buf = ShortArray(minBuf / 2)
-                          var spikeCount = 0
-                          var windowStart = 0L
+                          val buf = ShortArray(512) // about 32 ms per chunk
+                          var baseline = 800.0      // running average of room noise
+                          var clapCount = 0
+                          var lastClapAt = 0L
+                          var ignoreUntil = 0L
 
                           while (running.get()) {
                               val read = rec.read(buf, 0, buf.size)
@@ -708,21 +717,38 @@ jobs:
                                   if (v > peak) peak = v
                               }
 
-                              if (peak > 23000) {
-                                  val now = System.currentTimeMillis()
-                                  if (windowStart == 0L || now - windowStart > 1400L) {
-                                      windowStart = now
-                                      spikeCount = 1
-                                  } else {
-                                      spikeCount++
-                                  }
+                              val now = System.currentTimeMillis()
 
-                                  if (spikeCount >= 2 && now - lastTriggeredAt > 4000L) {
-                                      lastTriggeredAt = now
-                                      spikeCount = 0
-                                      windowStart = 0L
+                              // While Morex is talking (or just finished), listen to nothing
+                              if (now < ignoreUntil) {
+                                  clapCount = 0
+                                  lastClapAt = 0L
+                                  continue
+                              }
+
+                              // Slowly learn the normal background level (ignore sudden spikes)
+                              if (peak < baseline * 3) {
+                                  baseline = baseline * 0.98 + peak * 0.02
+                              }
+
+                              val isClap = peak >= minClapPeak && peak >= baseline * loudnessRatio
+
+                              if (isClap && now - lastClapAt > clapDebounceMs) {
+                                  if (clapCount == 0 || now - lastClapAt > maxGapBetweenClapsMs) {
+                                      clapCount = 1
+                                  } else {
+                                      clapCount++
+                                  }
+                                  lastClapAt = now
+
+                                  if (clapCount >= clapsNeeded) {
+                                      clapCount = 0
+                                      lastClapAt = 0L
+                                      ignoreUntil = now + ignoreAfterTriggerMs
                                       MorexVoiceEngine.speakThreeTimes(ctx, "Hey, I'm here.")
                                   }
+                              } else if (clapCount > 0 && now - lastClapAt > maxGapBetweenClapsMs) {
+                                  clapCount = 0
                               }
                           }
                       } catch (_: Exception) {
