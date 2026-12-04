@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v3.2
+name: Build MOOREX Hub APK v3.3
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 32
-                  versionName = "3.2"
+                  versionCode = 33
+                  versionName = "3.3"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -302,6 +302,8 @@ jobs:
           package com.olamoore.morex
 
           import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
           import android.speech.tts.TextToSpeech
           import android.speech.tts.UtteranceProgressListener
           import java.util.Locale
@@ -311,7 +313,33 @@ jobs:
               private var tts: TextToSpeech? = null
               private var ready = false
               private val pending = ArrayList<Triple<String, String, Int>>()
-              private var listener: UtteranceProgressListener? = null
+              private var externalListener: UtteranceProgressListener? = null
+              private val doneCallbacks = HashMap<String, () -> Unit>()
+              private val main = Handler(Looper.getMainLooper())
+
+              private fun fireDone(id: String?) {
+                  if (id == null) return
+                  val cb = synchronized(doneCallbacks) { doneCallbacks.remove(id) }
+                  if (cb != null) main.post { cb() }
+              }
+
+              private val dispatcher = object : UtteranceProgressListener() {
+                  override fun onStart(utteranceId: String?) {
+                      externalListener?.onStart(utteranceId)
+                  }
+
+                  override fun onDone(utteranceId: String?) {
+                      fireDone(utteranceId)
+                      externalListener?.onDone(utteranceId)
+                  }
+
+                  @Deprecated("Deprecated in Java")
+                  override fun onError(utteranceId: String?) {
+                      fireDone(utteranceId)
+                      @Suppress("DEPRECATION")
+                      externalListener?.onError(utteranceId)
+                  }
+              }
 
               fun ensure(ctx: Context, onReady: (() -> Unit)? = null) {
                   if (tts != null) {
@@ -325,7 +353,7 @@ jobs:
                           if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
                               engine.setLanguage(Locale.US)
                           }
-                          listener?.let { engine.setOnUtteranceProgressListener(it) }
+                          engine.setOnUtteranceProgressListener(dispatcher)
                           ready = true
                           for (item in pending) {
                               engine.speak(item.first, item.third, null, item.second)
@@ -337,8 +365,7 @@ jobs:
               }
 
               fun setListener(l: UtteranceProgressListener?) {
-                  listener = l
-                  tts?.setOnUtteranceProgressListener(l)
+                  externalListener = l
               }
 
               fun speak(
@@ -360,10 +387,10 @@ jobs:
                   engine.speak(text, queueMode, null, utteranceId)
               }
 
-              fun speakThreeTimes(ctx: Context, phrase: String) {
-                  speak(ctx, phrase, utteranceId = "clap-1", queueMode = TextToSpeech.QUEUE_FLUSH)
-                  speak(ctx, phrase, utteranceId = "clap-2", queueMode = TextToSpeech.QUEUE_ADD)
-                  speak(ctx, phrase, utteranceId = "clap-3", queueMode = TextToSpeech.QUEUE_ADD)
+              // Speak, and run "then" on the main thread once the speech has finished.
+              fun speakThen(ctx: Context, text: String, utteranceId: String, queueMode: Int, then: () -> Unit) {
+                  synchronized(doneCallbacks) { doneCallbacks[utteranceId] = then }
+                  speak(ctx, text, utteranceId, queueMode)
               }
 
               fun stop() {
@@ -436,6 +463,14 @@ jobs:
           object IncomingMessageStore {
               @Volatile
               var latest: IncomingMsgItem? = null
+
+              // While a message is being read and answered, newer messages are not read (so a reply never goes to the wrong person)
+              @Volatile
+              var busyUntil = 0L
+
+              // After a reply is sent, ignore the notification updates it causes
+              @Volatile
+              var suppressUntil = 0L
           }
 
           class MorexNotificationListener : NotificationListenerService() {
@@ -452,9 +487,19 @@ jobs:
 
               override fun onNotificationPosted(sbn: StatusBarNotification?) {
                   val item = sbn ?: return
+                  if (item.packageName == packageName) return
+
+                  // Any notification can play a sound: keep the clap finder quiet for a few seconds
+                  ClapFinderMonitor.pauseFor(6000L)
+
                   if (item.packageName !in supportedPackages) return
-                  val extras = item.notification?.extras ?: return
-                  if (item.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+                  val notif = item.notification ?: return
+                  if (notif.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
+                  val extras = notif.extras ?: return
+
+                  val now = System.currentTimeMillis()
+                  if (now < IncomingMessageStore.suppressUntil) return
+                  if (now < IncomingMessageStore.busyUntil) return
 
                   val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
                   val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
@@ -463,31 +508,56 @@ jobs:
                   if (sender.isBlank() && body.isBlank()) return
 
                   val key = item.packageName + "|" + sender + "|" + body
-                  val nowMs = System.currentTimeMillis()
-                  if (key == lastKey && nowMs - lastKeyAt < 30000L) return
+                  if (key == lastKey && now - lastKeyAt < 30000L) return
                   lastKey = key
-                  lastKeyAt = nowMs
+                  lastKeyAt = now
 
                   val appLabel = when (item.packageName) {
                       "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
                       else -> "SMS"
                   }
 
-                  val replyAct = findReplyAction(item.notification)
                   val msgItem = IncomingMsgItem(
                       appLabel = appLabel,
                       sender = if (sender.isBlank()) "someone" else sender,
                       body = body,
-                      replyAction = replyAct
+                      replyAction = findReplyAction(notif)
                   )
                   IncomingMessageStore.latest = msgItem
+                  announce(msgItem)
+              }
 
-                  val spoken = if (body.isBlank()) {
-                      "New $appLabel notification from ${msgItem.sender}."
-                  } else {
-                      "New $appLabel from ${msgItem.sender}: ${body.take(180)}."
+              private fun announce(m: IncomingMsgItem) {
+                  var text = "You have a message on " + m.appLabel + " from " + m.sender + "."
+                  if (m.body.isNotBlank()) {
+                      var b = m.body.take(300).trim()
+                      if (!(b.endsWith(".") || b.endsWith("!") || b.endsWith("?"))) b += "."
+                      text += " It says: " + b
                   }
-                  MorexVoiceEngine.speak(this, spoken, queueMode = TextToSpeech.QUEUE_ADD)
+
+                  val id = "incoming-" + System.nanoTime()
+                  val canReply = m.replyAction != null
+                  if (canReply) {
+                      IncomingMessageStore.busyUntil = System.currentTimeMillis() + 90000L
+                      ClapFinderMonitor.pauseFor(90000L)
+                      MorexVoiceEngine.speakThen(this, text + " Do you want to reply?", id, TextToSpeech.QUEUE_ADD) {
+                          launchReplyFlow()
+                      }
+                  } else {
+                      ClapFinderMonitor.pauseFor(15000L)
+                      MorexVoiceEngine.speak(this, text, id, TextToSpeech.QUEUE_ADD)
+                  }
+              }
+
+              private fun launchReplyFlow() {
+                  val i = Intent(this, VoiceActivity::class.java)
+                  i.putExtra("reply_flow", true)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  try {
+                      startActivity(i)
+                  } catch (_: Exception) {
+                      IncomingMessageStore.busyUntil = 0L
+                  }
               }
 
               private fun findReplyAction(notif: Notification): Notification.Action? {
@@ -530,7 +600,8 @@ jobs:
                               }
                               RemoteInput.addResultsToIntent(inputs, fillIntent, bundle)
                               act.actionIntent.send(ctx, 0, fillIntent)
-                              "Replied to ${msg.sender} on ${msg.appLabel}: $clean."
+                              IncomingMessageStore.suppressUntil = System.currentTimeMillis() + 20000L
+                              "Reply sent to ${msg.sender} on ${msg.appLabel}."
                           } catch (_: Exception) {
                               "Could not send quick reply directly to ${msg.sender}."
                           }
@@ -620,6 +691,7 @@ jobs:
               }
 
               private fun announceCaller(rawNumber: String?) {
+                  ClapFinderMonitor.pauseFor(30000L)
                   val now = System.currentTimeMillis()
                   val cleanNum = rawNumber?.trim().orEmpty()
                   if (now - lastAnnouncedAt < 8000L) {
@@ -669,6 +741,18 @@ jobs:
 
           class ClapFinderMonitor(private val ctx: Context) {
 
+              companion object {
+                  @Volatile
+                  private var pausedUntil = 0L
+
+                  // Other parts of the app call this when they know a loud sound is coming
+                  // (notification tone, ringtone, Morex talking) so it is never mistaken for claps.
+                  fun pauseFor(ms: Long) {
+                      val until = System.currentTimeMillis() + ms
+                      if (until > pausedUntil) pausedUntil = until
+                  }
+              }
+
               private val running = AtomicBoolean(false)
               private val generation = AtomicInteger(0)
               private var worker: Thread? = null
@@ -677,6 +761,7 @@ jobs:
               private val loudnessRatio = 4.5
               private val clapDebounceMs = 120L
               private val maxGapBetweenClapsMs = 1200L
+              private val maxClapChunks = 4          // a clap is a short burst (about 130 ms); tones and music are longer
               private val clapsNeeded = 3
               private val ignoreAfterTriggerMs = 4000L
               private val ignoreAfterSpeechMs = 2500L
@@ -717,6 +802,7 @@ jobs:
                           var clapCount = 0
                           var lastClapAt = 0L
                           var ignoreUntil = 0L
+                          var loudRun = 0
 
                           while (running.get() && generation.get() == myGen) {
                               val read = rec.read(buf, 0, buf.size)
@@ -730,16 +816,13 @@ jobs:
 
                               val now = System.currentTimeMillis()
 
-                              // Never listen while the phone itself is talking
                               if (MorexVoiceEngine.isSpeaking()) {
                                   ignoreUntil = now + ignoreAfterSpeechMs
-                                  clapCount = 0
-                                  lastClapAt = 0L
-                                  continue
                               }
-                              if (now < ignoreUntil) {
+                              if (now < ignoreUntil || now < pausedUntil) {
                                   clapCount = 0
                                   lastClapAt = 0L
+                                  loudRun = 0
                                   continue
                               }
 
@@ -747,23 +830,31 @@ jobs:
                                   baseline = baseline * 0.98 + peak * 0.02
                               }
 
-                              val isClap = peak >= minClapPeak && peak >= baseline * loudnessRatio
+                              val loud = peak >= minClapPeak && peak >= baseline * loudnessRatio
 
-                              if (isClap && now - lastClapAt > clapDebounceMs) {
-                                  if (clapCount == 0 || now - lastClapAt > maxGapBetweenClapsMs) {
-                                      clapCount = 1
-                                  } else {
-                                      clapCount++
-                                  }
-                                  lastClapAt = now
+                              if (loud) {
+                                  if (loudRun < 100) loudRun++
+                              } else if (loudRun > 0) {
+                                  val shortBurst = loudRun <= maxClapChunks
+                                  loudRun = 0
+                                  if (shortBurst && now - lastClapAt > clapDebounceMs) {
+                                      if (clapCount == 0 || now - lastClapAt > maxGapBetweenClapsMs) {
+                                          clapCount = 1
+                                      } else {
+                                          clapCount++
+                                      }
+                                      lastClapAt = now
 
-                                  if (clapCount >= clapsNeeded) {
-                                      clapCount = 0
-                                      lastClapAt = 0L
-                                      ignoreUntil = now + ignoreAfterTriggerMs
-                                      MorexVoiceEngine.speak(ctx, "Hey, I'm here.", "clap-1")
+                                      if (clapCount >= clapsNeeded) {
+                                          clapCount = 0
+                                          lastClapAt = 0L
+                                          ignoreUntil = now + ignoreAfterTriggerMs
+                                          MorexVoiceEngine.speak(ctx, "Hey, I'm here.", "clap-1")
+                                      }
                                   }
-                              } else if (clapCount > 0 && now - lastClapAt > maxGapBetweenClapsMs) {
+                              }
+
+                              if (clapCount > 0 && lastClapAt > 0L && now - lastClapAt > maxGapBetweenClapsMs) {
                                   clapCount = 0
                               }
                           }
@@ -913,7 +1004,7 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v3.2 Ready")
+                      .setContentTitle("MOOREX AI Hub v3.3 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -1616,6 +1707,7 @@ jobs:
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
           import android.speech.tts.UtteranceProgressListener
           import android.util.Base64
           import android.view.Gravity
@@ -1659,6 +1751,8 @@ jobs:
               private var photoFile: File? = null
               private var photoQuestion = ""
               private var photoRead = false
+              private var replyFlow = false
+              private var stage = 0   // 0 = normal, 1 = waiting for yes/no, 2 = waiting for the reply text
 
               private val handler = Handler(Looper.getMainLooper())
 
@@ -1726,6 +1820,7 @@ jobs:
                   }
 
                   greet = intent?.getBooleanExtra("greet", false) == true
+                  replyFlow = intent?.getBooleanExtra("reply_flow", false) == true
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -1772,6 +1867,11 @@ jobs:
 
               private fun beginSession() {
                   if (finished) return
+                  if (replyFlow) {
+                      stage = 1
+                      startListening()
+                      return
+                  }
                   if (greet) {
                       orbView.mode = 3
                       label.text = "Hey, I'm listening."
@@ -1801,6 +1901,10 @@ jobs:
                       override fun onBufferReceived(buffer: ByteArray?) {}
                       override fun onEndOfSpeech() {}
                       override fun onError(error: Int) {
+                          if (stage > 0) {
+                              finishQuiet()
+                              return
+                          }
                           if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                               sayAndFinish("Sorry, I did not catch that.")
                           } else {
@@ -1809,6 +1913,14 @@ jobs:
                       }
                       override fun onResults(results: Bundle?) {
                           val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          if (stage == 1) {
+                              handleYesNo(text)
+                              return
+                          }
+                          if (stage == 2) {
+                              handleReplyText(text)
+                              return
+                          }
                           if (text.isBlank()) {
                               sayAndFinish("Sorry, I did not catch that.")
                           } else if (!handleLocalCommand(text)) {
@@ -1890,6 +2002,36 @@ jobs:
                   }
 
                   return handleContactCommand(raw)
+              }
+
+              private fun handleYesNo(text: String) {
+                  val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
+                  label.text = text
+                  val yes = Regex("\\b(yes|yeah|yep|yup|sure|okay|ok|please|reply|go ahead|do it)\\b").containsMatchIn(t)
+                  val no = Regex("\\b(no|nope|nah|don't|do not|cancel|skip|ignore|later)\\b").containsMatchIn(t)
+                  if (yes && !no) {
+                      stage = 2
+                      orbView.mode = 3
+                      label.text = "Say your reply."
+                      MorexVoiceEngine.speakThen(this, "Okay, say your reply.", "replyprompt", TextToSpeech.QUEUE_FLUSH) {
+                          startListening()
+                      }
+                  } else {
+                      stage = 0
+                      sayAndFinish("Okay.")
+                  }
+              }
+
+              private fun handleReplyText(text: String) {
+                  stage = 0
+                  val clean = text.trim()
+                  if (clean.isBlank()) {
+                      sayAndFinish("I did not hear a reply, so I cancelled it.")
+                      return
+                  }
+                  label.text = clean
+                  val result = MorexNotificationListener.sendVoiceReply(this, clean)
+                  sayAndFinish(result)
               }
 
               private fun runResult(r: CmdResult) {
@@ -2433,6 +2575,7 @@ jobs:
 
               override fun onDestroy() {
                   finished = true
+                  if (replyFlow) IncomingMessageStore.busyUntil = 0L
                   handler.removeCallbacksAndMessages(null)
                   MorexVoiceEngine.setListener(null)
                   try { recognizer?.destroy() } catch (_: Exception) {}
@@ -2812,7 +2955,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.2 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.3 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -2932,7 +3075,7 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v3.2
+      - name: Build MOOREX Hub APK v3.3
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -2951,17 +3094,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v3.2 Artifact
+      - name: Upload MOOREX Hub v3.3 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v3.2-APK
+          name: MOOREX-Hub-v3.3-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v3.2
+      - name: Publish Release v3.3
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.2.apk
-          gh release create "hub-v3-2-${{ github.run_number }}" MOOREX-Hub-v3.2.apk \
-            --title "MOOREX Hub APK v3.2 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v3.2: clap finder fixed (3 claps, says Hey I'm here once, never listens while talking) and more sensitive, no repeated message or call announcements, safer startup on Android 14, plus all v3.1 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.3.apk
+          gh release create "hub-v3-3-${{ github.run_number }}" MOOREX-Hub-v3.3.apk \
+            --title "MOOREX Hub APK v3.3 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.3: every SMS and WhatsApp message is read aloud (You have a message on WhatsApp from ...), Morex asks if you want to reply, types exactly what you say and sends it directly. Clap finder no longer reacts to notification sounds or ringtones. Plus all v3.2 features."
