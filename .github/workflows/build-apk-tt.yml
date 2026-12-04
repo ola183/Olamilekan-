@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v3.1
+name: Build MOOREX Hub APK v3.2
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 31
-                  versionName = "3.1"
+                  versionCode = 32
+                  versionName = "3.2"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -369,6 +369,10 @@ jobs:
               fun stop() {
                   try { tts?.stop() } catch (_: Exception) {}
               }
+
+              fun isSpeaking(): Boolean {
+                  return try { tts?.isSpeaking == true } catch (_: Exception) { false }
+              }
           }
           EOF
 
@@ -443,16 +447,26 @@ jobs:
                   "com.android.mms"
               )
 
+              private var lastKey = ""
+              private var lastKeyAt = 0L
+
               override fun onNotificationPosted(sbn: StatusBarNotification?) {
                   val item = sbn ?: return
                   if (item.packageName !in supportedPackages) return
                   val extras = item.notification?.extras ?: return
+                  if (item.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
                   val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
                   val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
                       ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
 
                   if (sender.isBlank() && body.isBlank()) return
+
+                  val key = item.packageName + "|" + sender + "|" + body
+                  val nowMs = System.currentTimeMillis()
+                  if (key == lastKey && nowMs - lastKeyAt < 30000L) return
+                  lastKey = key
+                  lastKeyAt = nowMs
 
                   val appLabel = when (item.packageName) {
                       "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
@@ -608,7 +622,7 @@ jobs:
               private fun announceCaller(rawNumber: String?) {
                   val now = System.currentTimeMillis()
                   val cleanNum = rawNumber?.trim().orEmpty()
-                  if (cleanNum.isNotEmpty() && cleanNum == lastAnnouncedNumber && now - lastAnnouncedAt < 6000L) {
+                  if (now - lastAnnouncedAt < 8000L) {
                       return
                   }
                   lastAnnouncedNumber = cleanNum
@@ -650,43 +664,43 @@ jobs:
           import android.media.MediaRecorder
           import androidx.core.content.ContextCompat
           import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
           import kotlin.math.abs
 
           class ClapFinderMonitor(private val ctx: Context) {
 
               private val running = AtomicBoolean(false)
+              private val generation = AtomicInteger(0)
               private var worker: Thread? = null
 
-              // Tuning
-              private val minClapPeak = 20000        // a clap must be at least this loud (max is 32767)
-              private val loudnessRatio = 6.0        // and this many times louder than the room noise
-              private val clapDebounceMs = 150L      // one clap lasts several audio chunks, count it once
-              private val maxGapBetweenClapsMs = 1000L
+              private val minClapPeak = 14000
+              private val loudnessRatio = 4.5
+              private val clapDebounceMs = 120L
+              private val maxGapBetweenClapsMs = 1200L
               private val clapsNeeded = 3
-              private val ignoreAfterTriggerMs = 15000L  // ignore the mic while Morex is talking (prevents self-trigger loop)
+              private val ignoreAfterTriggerMs = 4000L
+              private val ignoreAfterSpeechMs = 2500L
 
               @SuppressLint("MissingPermission")
               fun start() {
-                  if (running.getAndSet(true)) return
+                  if (running.get()) return
                   if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                      running.set(false)
                       return
                   }
+                  running.set(true)
+                  val myGen = generation.incrementAndGet()
 
                   val t = Thread {
-                      val sampleRate = 16000
-                      val minBuf = AudioRecord.getMinBufferSize(
-                          sampleRate,
-                          AudioFormat.CHANNEL_IN_MONO,
-                          AudioFormat.ENCODING_PCM_16BIT
-                      )
-                      if (minBuf <= 0) {
-                          running.set(false)
-                          return@Thread
-                      }
-
                       var recorder: AudioRecord? = null
                       try {
+                          val sampleRate = 16000
+                          val minBuf = AudioRecord.getMinBufferSize(
+                              sampleRate,
+                              AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT
+                          )
+                          if (minBuf <= 0) return@Thread
+
                           val rec = AudioRecord(
                               MediaRecorder.AudioSource.MIC,
                               sampleRate,
@@ -695,19 +709,16 @@ jobs:
                               maxOf(minBuf * 2, 4096)
                           )
                           recorder = rec
-                          if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                              running.set(false)
-                              return@Thread
-                          }
+                          if (rec.state != AudioRecord.STATE_INITIALIZED) return@Thread
                           rec.startRecording()
 
-                          val buf = ShortArray(512) // about 32 ms per chunk
-                          var baseline = 800.0      // running average of room noise
+                          val buf = ShortArray(512)
+                          var baseline = 800.0
                           var clapCount = 0
                           var lastClapAt = 0L
                           var ignoreUntil = 0L
 
-                          while (running.get()) {
+                          while (running.get() && generation.get() == myGen) {
                               val read = rec.read(buf, 0, buf.size)
                               if (read <= 0) continue
 
@@ -719,14 +730,19 @@ jobs:
 
                               val now = System.currentTimeMillis()
 
-                              // While Morex is talking (or just finished), listen to nothing
+                              // Never listen while the phone itself is talking
+                              if (MorexVoiceEngine.isSpeaking()) {
+                                  ignoreUntil = now + ignoreAfterSpeechMs
+                                  clapCount = 0
+                                  lastClapAt = 0L
+                                  continue
+                              }
                               if (now < ignoreUntil) {
                                   clapCount = 0
                                   lastClapAt = 0L
                                   continue
                               }
 
-                              // Slowly learn the normal background level (ignore sudden spikes)
                               if (peak < baseline * 3) {
                                   baseline = baseline * 0.98 + peak * 0.02
                               }
@@ -745,7 +761,7 @@ jobs:
                                       clapCount = 0
                                       lastClapAt = 0L
                                       ignoreUntil = now + ignoreAfterTriggerMs
-                                      MorexVoiceEngine.speakThreeTimes(ctx, "Hey, I'm here.")
+                                      MorexVoiceEngine.speak(ctx, "Hey, I'm here.", "clap-1")
                                   }
                               } else if (clapCount > 0 && now - lastClapAt > maxGapBetweenClapsMs) {
                                   clapCount = 0
@@ -755,7 +771,7 @@ jobs:
                       } finally {
                           try { recorder?.stop() } catch (_: Exception) {}
                           try { recorder?.release() } catch (_: Exception) {}
-                          running.set(false)
+                          if (generation.get() == myGen) running.set(false)
                       }
                   }
                   t.isDaemon = true
@@ -765,6 +781,7 @@ jobs:
 
               fun stop() {
                   running.set(false)
+                  generation.incrementAndGet()
                   try { worker?.interrupt() } catch (_: Exception) {}
                   worker = null
               }
@@ -824,6 +841,10 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import androidx.core.app.ServiceCompat
           import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
@@ -892,13 +913,29 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v3.1 Ready")
+                      .setContentTitle("MOOREX AI Hub v3.2 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
                       .setSilent(true)
                       .setOngoing(true)
                       .build()
+              }
+
+              private fun goForeground() {
+                  val notif = buildNotification()
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                          val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                          if (micOk) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                          ServiceCompat.startForeground(this, NOTIF_ID, notif, type)
+                      } else {
+                          startForeground(NOTIF_ID, notif)
+                      }
+                  } catch (_: Exception) {
+                      try { startForeground(NOTIF_ID, notif) } catch (_: Exception) {}
+                  }
               }
 
               private fun onOrbTap() {
@@ -954,7 +991,7 @@ jobs:
               override fun onCreate() {
                   super.onCreate()
                   createChannel()
-                  startForeground(NOTIF_ID, buildNotification())
+                  goForeground()
                   MorexVoiceEngine.ensure(this)
                   callerAnnouncer.start()
                   clapFinder.start()
@@ -968,7 +1005,7 @@ jobs:
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   createChannel()
-                  startForeground(NOTIF_ID, buildNotification())
+                  goForeground()
 
                   val action = intent?.action
                   if (action == ACTION_HOURLY) {
@@ -981,8 +1018,10 @@ jobs:
                   }
                   if (appVisible) {
                       orb.hide()
+                      clapFinder.stop()
                   } else {
                       orb.show()
+                      clapFinder.start()
                   }
                   scheduleNextHour()
                   return START_STICKY
@@ -1669,8 +1708,10 @@ jobs:
                       "fail" -> {
                           handler.postDelayed({ finishQuiet() }, 5000L)
                       }
-                      else -> {
+                      "end", "answer" -> {
                           handler.postDelayed({ finishQuiet() }, 400L)
+                      }
+                      else -> {
                       }
                   }
               }
@@ -2771,7 +2812,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.1 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.2 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -2891,7 +2932,7 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v3.1
+      - name: Build MOOREX Hub APK v3.2
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -2910,17 +2951,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v3.1 Artifact
+      - name: Upload MOOREX Hub v3.2 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v3.1-APK
+          name: MOOREX-Hub-v3.2-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v3.1
+      - name: Publish Release v3.2
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.1.apk
-          gh release create "hub-v3-1-${{ github.run_number }}" MOOREX-Hub-v3.1.apk \
-            --title "MOOREX Hub APK v3.1 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v3.1 Batch 1: Hey I'm listening on hub open, SMS and WhatsApp notification reading (17), voice message replies (18), incoming caller announcement (19), clap finder speaking Hey I'm here 3x, plus v3.0 core voice, offline KB, vision/OCR, and device controls."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.2.apk
+          gh release create "hub-v3-2-${{ github.run_number }}" MOOREX-Hub-v3.2.apk \
+            --title "MOOREX Hub APK v3.2 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.2: clap finder fixed (3 claps, says Hey I'm here once, never listens while talking) and more sensitive, no repeated message or call announcements, safer startup on Android 14, plus all v3.1 features."
