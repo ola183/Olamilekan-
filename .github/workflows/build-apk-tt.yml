@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v3.3
+name: Build MOOREX Hub APK v3.4
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 33
-                  versionName = "3.3"
+                  versionCode = 34
+                  versionName = "3.4"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -734,6 +734,7 @@ jobs:
           import android.media.AudioFormat
           import android.media.AudioRecord
           import android.media.MediaRecorder
+          import android.os.PowerManager
           import androidx.core.content.ContextCompat
           import java.util.concurrent.atomic.AtomicBoolean
           import java.util.concurrent.atomic.AtomicInteger
@@ -797,6 +798,7 @@ jobs:
                           if (rec.state != AudioRecord.STATE_INITIALIZED) return@Thread
                           rec.startRecording()
 
+                          val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
                           val buf = ShortArray(512)
                           var baseline = 800.0
                           var clapCount = 0
@@ -813,11 +815,22 @@ jobs:
                                   val v = abs(buf[i].toInt())
                                   if (v > peak) peak = v
                               }
+                              // Claps are sharp, hissy sounds (many zero crossings). Taps, buttons and thumps are low and dull.
+                              var crossings = 0
+                              for (i in 1 until read) {
+                                  if ((buf[i] >= 0) != (buf[i - 1] >= 0)) crossings++
+                              }
+                              val zcr = crossings.toDouble() / read.toDouble()
 
                               val now = System.currentTimeMillis()
 
                               if (MorexVoiceEngine.isSpeaking()) {
                                   ignoreUntil = now + ignoreAfterSpeechMs
+                              }
+                              // Clap finder is for a lost phone: do nothing while the screen is on (you are touching it),
+                              // and for 3 seconds after (screen lock click).
+                              if (pm.isInteractive) {
+                                  ignoreUntil = now + 3000L
                               }
                               if (now < ignoreUntil || now < pausedUntil) {
                                   clapCount = 0
@@ -830,7 +843,7 @@ jobs:
                                   baseline = baseline * 0.98 + peak * 0.02
                               }
 
-                              val loud = peak >= minClapPeak && peak >= baseline * loudnessRatio
+                              val loud = peak >= minClapPeak && peak >= baseline * loudnessRatio && zcr >= 0.10
 
                               if (loud) {
                                   if (loudRun < 100) loudRun++
@@ -1004,7 +1017,7 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v3.3 Ready")
+                      .setContentTitle("MOOREX AI Hub v3.4 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -2955,7 +2968,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.3 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.4 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -3026,7 +3039,21 @@ jobs:
                           } catch (_: Exception) {}
                       }
                   }
+                  if (micOk) promptNotificationAccess()
                   pingHub(HubKeepAliveService.ACTION_ORB_HIDE)
+              }
+
+              private fun promptNotificationAccess() {
+                  val enabled = androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+                  if (enabled) return
+                  if (!Settings.canDrawOverlays(this)) return
+                  val prefs = getSharedPreferences("morex_orb", MODE_PRIVATE)
+                  val last = prefs.getLong("last_listener_prompt", 0L)
+                  if (System.currentTimeMillis() - last < 600000L) return
+                  prefs.edit().putLong("last_listener_prompt", System.currentTimeMillis()).apply()
+                  try {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  } catch (_: Exception) {}
               }
 
               override fun onPause() {
@@ -3075,7 +3102,7 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v3.3
+      - name: Build MOOREX Hub APK v3.4
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -3094,17 +3121,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v3.3 Artifact
+      - name: Upload MOOREX Hub v3.4 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v3.3-APK
+          name: MOOREX-Hub-v3.4-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v3.3
+      - name: Publish Release v3.4
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.3.apk
-          gh release create "hub-v3-3-${{ github.run_number }}" MOOREX-Hub-v3.3.apk \
-            --title "MOOREX Hub APK v3.3 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v3.3: every SMS and WhatsApp message is read aloud (You have a message on WhatsApp from ...), Morex asks if you want to reply, types exactly what you say and sends it directly. Clap finder no longer reacts to notification sounds or ringtones. Plus all v3.2 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.4.apk
+          gh release create "hub-v3-4-${{ github.run_number }}" MOOREX-Hub-v3.4.apk \
+            --title "MOOREX Hub APK v3.4 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.4: clap finder now only listens while the screen is off and only reacts to real claps (not taps or button presses); app opens Notification access settings automatically if it is off. Plus all v3.3 features."
