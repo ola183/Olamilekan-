@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v3.4
+name: Build MOOREX Hub APK v3.5
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 34
-                  versionName = "3.4"
+                  versionCode = 35
+                  versionName = "3.5"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -134,6 +134,8 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -176,6 +178,12 @@ jobs:
                           android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                           android:value="Voice assistant overlay, caller announcement, clap finder, and hourly service" />
                   </service>
+
+                  <service
+                      android:name=".ScreenCaptureService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
 
                   <service
                       android:name=".MorexNotificationListener"
@@ -732,8 +740,11 @@ jobs:
           import android.content.Context
           import android.content.pm.PackageManager
           import android.media.AudioFormat
+          import android.media.AudioManager
           import android.media.AudioRecord
           import android.media.MediaRecorder
+          import android.os.Handler
+          import android.os.Looper
           import android.os.PowerManager
           import androidx.core.content.ContextCompat
           import java.util.concurrent.atomic.AtomicBoolean
@@ -745,6 +756,13 @@ jobs:
               companion object {
                   @Volatile
                   private var pausedUntil = 0L
+
+                  // For the "is the clap finder working" voice check
+                  @Volatile
+                  var active = false
+
+                  @Volatile
+                  var lastPeak = 0
 
                   // Other parts of the app call this when they know a loud sound is coming
                   // (notification tone, ringtone, Morex talking) so it is never mistaken for claps.
@@ -758,16 +776,17 @@ jobs:
               private val generation = AtomicInteger(0)
               private var worker: Thread? = null
 
-              private val minClapPeak = 14000
-              private val loudnessRatio = 4.5
+              // v3.5: easier to trigger. A normal clap one or two metres from the phone now counts.
+              private val minClapPeak = 5000
+              private val loudnessRatio = 3.5
+              private val minZcr = 0.05
               private val clapDebounceMs = 120L
-              private val maxGapBetweenClapsMs = 1200L
-              private val maxClapChunks = 4          // a clap is a short burst (about 130 ms); tones and music are longer
+              private val maxGapBetweenClapsMs = 1500L
+              private val maxClapChunks = 6          // a clap is a short burst (under about 200 ms); tones and music are longer
               private val clapsNeeded = 3
-              private val ignoreAfterTriggerMs = 4000L
+              private val ignoreAfterTriggerMs = 5000L
               private val ignoreAfterSpeechMs = 2500L
 
-              @SuppressLint("MissingPermission")
               fun start() {
                   if (running.get()) return
                   if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -777,105 +796,31 @@ jobs:
                   val myGen = generation.incrementAndGet()
 
                   val t = Thread {
-                      var recorder: AudioRecord? = null
+                      var wake: PowerManager.WakeLock? = null
                       try {
-                          val sampleRate = 16000
-                          val minBuf = AudioRecord.getMinBufferSize(
-                              sampleRate,
-                              AudioFormat.CHANNEL_IN_MONO,
-                              AudioFormat.ENCODING_PCM_16BIT
-                          )
-                          if (minBuf <= 0) return@Thread
-
-                          val rec = AudioRecord(
-                              MediaRecorder.AudioSource.MIC,
-                              sampleRate,
-                              AudioFormat.CHANNEL_IN_MONO,
-                              AudioFormat.ENCODING_PCM_16BIT,
-                              maxOf(minBuf * 2, 4096)
-                          )
-                          recorder = rec
-                          if (rec.state != AudioRecord.STATE_INITIALIZED) return@Thread
-                          rec.startRecording()
-
                           val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-                          val buf = ShortArray(512)
-                          var baseline = 800.0
-                          var clapCount = 0
-                          var lastClapAt = 0L
-                          var ignoreUntil = 0L
-                          var loudRun = 0
-
+                          // Keeps the CPU awake while the screen is off so the microphone is not starved
+                          try {
+                              val w = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "morex:clapfinder")
+                              w.setReferenceCounted(false)
+                              w.acquire()
+                              wake = w
+                          } catch (_: Exception) {
+                          }
+                          active = true
                           while (running.get() && generation.get() == myGen) {
-                              val read = rec.read(buf, 0, buf.size)
-                              if (read <= 0) continue
-
-                              var peak = 0
-                              for (i in 0 until read) {
-                                  val v = abs(buf[i].toInt())
-                                  if (v > peak) peak = v
-                              }
-                              // Claps are sharp, hissy sounds (many zero crossings). Taps, buttons and thumps are low and dull.
-                              var crossings = 0
-                              for (i in 1 until read) {
-                                  if ((buf[i] >= 0) != (buf[i - 1] >= 0)) crossings++
-                              }
-                              val zcr = crossings.toDouble() / read.toDouble()
-
-                              val now = System.currentTimeMillis()
-
-                              if (MorexVoiceEngine.isSpeaking()) {
-                                  ignoreUntil = now + ignoreAfterSpeechMs
-                              }
-                              // Clap finder is for a lost phone: do nothing while the screen is on (you are touching it),
-                              // and for 3 seconds after (screen lock click).
-                              if (pm.isInteractive) {
-                                  ignoreUntil = now + 3000L
-                              }
-                              if (now < ignoreUntil || now < pausedUntil) {
-                                  clapCount = 0
-                                  lastClapAt = 0L
-                                  loudRun = 0
-                                  continue
-                              }
-
-                              if (peak < baseline * 3) {
-                                  baseline = baseline * 0.98 + peak * 0.02
-                              }
-
-                              val loud = peak >= minClapPeak && peak >= baseline * loudnessRatio && zcr >= 0.10
-
-                              if (loud) {
-                                  if (loudRun < 100) loudRun++
-                              } else if (loudRun > 0) {
-                                  val shortBurst = loudRun <= maxClapChunks
-                                  loudRun = 0
-                                  if (shortBurst && now - lastClapAt > clapDebounceMs) {
-                                      if (clapCount == 0 || now - lastClapAt > maxGapBetweenClapsMs) {
-                                          clapCount = 1
-                                      } else {
-                                          clapCount++
-                                      }
-                                      lastClapAt = now
-
-                                      if (clapCount >= clapsNeeded) {
-                                          clapCount = 0
-                                          lastClapAt = 0L
-                                          ignoreUntil = now + ignoreAfterTriggerMs
-                                          MorexVoiceEngine.speak(ctx, "Hey, I'm here.", "clap-1")
-                                      }
-                                  }
-                              }
-
-                              if (clapCount > 0 && lastClapAt > 0L && now - lastClapAt > maxGapBetweenClapsMs) {
-                                  clapCount = 0
-                              }
+                              val retry = listenOnce(myGen, pm)
+                              if (!retry) break
+                              try { Thread.sleep(1500L) } catch (_: InterruptedException) { break }
                           }
                       } catch (_: Exception) {
                       } finally {
-                          try { recorder?.stop() } catch (_: Exception) {}
-                          try { recorder?.release() } catch (_: Exception) {}
-                          if (generation.get() == myGen) running.set(false)
+                          val w = wake
+                          try { if (w != null && w.isHeld) w.release() } catch (_: Exception) {}
+                          if (generation.get() == myGen) {
+                              running.set(false)
+                              active = false
+                          }
                       }
                   }
                   t.isDaemon = true
@@ -883,11 +828,157 @@ jobs:
                   t.start()
               }
 
+              // Returns true when the microphone should be opened again (it was busy, silent or broke).
+              @SuppressLint("MissingPermission")
+              private fun listenOnce(myGen: Int, pm: PowerManager): Boolean {
+                  var recorder: AudioRecord? = null
+                  try {
+                      val sampleRate = 16000
+                      val minBuf = AudioRecord.getMinBufferSize(
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT
+                      )
+                      if (minBuf <= 0) return false
+
+                      val rec = AudioRecord(
+                          MediaRecorder.AudioSource.MIC,
+                          sampleRate,
+                          AudioFormat.CHANNEL_IN_MONO,
+                          AudioFormat.ENCODING_PCM_16BIT,
+                          maxOf(minBuf * 2, 4096)
+                      )
+                      recorder = rec
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) return true
+                      rec.startRecording()
+
+                      val buf = ShortArray(512)
+                      var baseline = 600.0
+                      var clapCount = 0
+                      var lastClapAt = 0L
+                      var ignoreUntil = 0L
+                      var loudRun = 0
+                      var zeroChunks = 0
+                      var windowStart = System.currentTimeMillis()
+                      var windowMax = 0
+
+                      while (running.get() && generation.get() == myGen) {
+                          val read = rec.read(buf, 0, buf.size)
+                          if (read < 0) return true
+                          if (read == 0) continue
+
+                          var peak = 0
+                          for (i in 0 until read) {
+                              val v = abs(buf[i].toInt())
+                              if (v > peak) peak = v
+                          }
+                          // Claps are sharp, hissy sounds (many zero crossings). Taps, buttons and thumps are low and dull.
+                          var crossings = 0
+                          for (i in 1 until read) {
+                              if ((buf[i] >= 0) != (buf[i - 1] >= 0)) crossings++
+                          }
+                          val zcr = crossings.toDouble() / read.toDouble()
+
+                          val now = System.currentTimeMillis()
+
+                          // Remember the loudest sound of the last 3 seconds (used by the "test clap finder" voice check)
+                          if (peak > windowMax) windowMax = peak
+                          if (now - windowStart >= 3000L) {
+                              lastPeak = windowMax
+                              windowMax = 0
+                              windowStart = now
+                          }
+
+                          // A microphone that Android has silenced gives pure zeros: open it again
+                          if (peak == 0) {
+                              zeroChunks++
+                              if (zeroChunks > 400) return true
+                          } else {
+                              zeroChunks = 0
+                          }
+
+                          if (MorexVoiceEngine.isSpeaking()) {
+                              ignoreUntil = now + ignoreAfterSpeechMs
+                          }
+                          // Clap finder is for a lost phone: do nothing while the screen is on (you are touching it),
+                          // and for 3 seconds after (screen lock click).
+                          if (pm.isInteractive) {
+                              ignoreUntil = now + 3000L
+                          }
+                          if (now < ignoreUntil || now < pausedUntil) {
+                              clapCount = 0
+                              lastClapAt = 0L
+                              loudRun = 0
+                              continue
+                          }
+
+                          if (peak < baseline * 3) {
+                              baseline = baseline * 0.98 + peak * 0.02
+                          }
+
+                          val threshold = maxOf(minClapPeak.toDouble(), baseline * loudnessRatio)
+                          val loud = peak >= threshold && zcr >= minZcr
+
+                          if (loud) {
+                              if (loudRun < 100) loudRun++
+                          } else if (loudRun > 0) {
+                              val shortBurst = loudRun <= maxClapChunks
+                              loudRun = 0
+                              if (shortBurst && now - lastClapAt > clapDebounceMs) {
+                                  if (clapCount == 0 || now - lastClapAt > maxGapBetweenClapsMs) {
+                                      clapCount = 1
+                                  } else {
+                                      clapCount++
+                                  }
+                                  lastClapAt = now
+
+                                  if (clapCount >= clapsNeeded) {
+                                      clapCount = 0
+                                      lastClapAt = 0L
+                                      ignoreUntil = now + ignoreAfterTriggerMs
+                                      onTriggered()
+                                  }
+                              }
+                          }
+
+                          if (clapCount > 0 && lastClapAt > 0L && now - lastClapAt > maxGapBetweenClapsMs) {
+                              clapCount = 0
+                          }
+                      }
+                      return false
+                  } catch (_: Exception) {
+                      return true
+                  } finally {
+                      try { recorder?.stop() } catch (_: Exception) {}
+                      try { recorder?.release() } catch (_: Exception) {}
+                  }
+              }
+
+              // Phone found: make sure it is loud enough to hear, then call out.
+              private fun onTriggered() {
+                  try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                      val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                      if (cur < max * 8 / 10) {
+                          am.setStreamVolume(AudioManager.STREAM_MUSIC, max * 8 / 10, 0)
+                      }
+                  } catch (_: Exception) {
+                  }
+                  MorexVoiceEngine.speak(ctx, "Hey, I'm here. I'm over here. Hey, I'm here.", "clap-1")
+              }
+
               fun stop() {
                   running.set(false)
                   generation.incrementAndGet()
                   try { worker?.interrupt() } catch (_: Exception) {}
                   worker = null
+              }
+
+              // Opens the microphone fresh (used when the screen turns off)
+              fun restart() {
+                  stop()
+                  Handler(Looper.getMainLooper()).postDelayed({ start() }, 800L)
               }
           }
           EOF
@@ -968,11 +1059,16 @@ jobs:
                   const val ACTION_HOURLY = "com.olamoore.morex.ACTION_HOURLY_TIME"
                   const val ACTION_ORB_SHOW = "com.olamoore.morex.ACTION_ORB_SHOW"
                   const val ACTION_ORB_HIDE = "com.olamoore.morex.ACTION_ORB_HIDE"
+                  const val ACTION_ORB_REFRESH = "com.olamoore.morex.ACTION_ORB_REFRESH"
 
                   const val QUIET_START_HOUR = 23
                   const val QUIET_END_HOUR = 6
 
                   const val CHARGE_MESSAGE = "Thanks for charging me. Morex is appreciated."
+
+                  // While the screen is being captured, the floating orb is kept hidden so it is not in the picture
+                  @Volatile
+                  var captureHold = 0L
               }
 
               private var lastChargeSpoken = 0L
@@ -984,11 +1080,18 @@ jobs:
 
               private val powerReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context, intent: Intent?) {
-                      if (intent?.action != Intent.ACTION_POWER_CONNECTED) return
-                      val now = System.currentTimeMillis()
-                      if (now - lastChargeSpoken < 60000L) return
-                      lastChargeSpoken = now
-                      MorexVoiceEngine.speak(context, CHARGE_MESSAGE, queueMode = TextToSpeech.QUEUE_ADD)
+                      when (intent?.action) {
+                          Intent.ACTION_POWER_CONNECTED -> {
+                              val now = System.currentTimeMillis()
+                              if (now - lastChargeSpoken < 60000L) return
+                              lastChargeSpoken = now
+                              MorexVoiceEngine.speak(context, CHARGE_MESSAGE, queueMode = TextToSpeech.QUEUE_ADD)
+                          }
+                          Intent.ACTION_SCREEN_OFF -> {
+                              // Open the microphone fresh every time the screen turns off, so claps are heard
+                              clapFinder.restart()
+                          }
+                      }
                   }
               }
 
@@ -1017,7 +1120,7 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v3.4 Ready")
+                      .setContentTitle("MOOREX AI Hub v3.5 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -1099,10 +1202,12 @@ jobs:
                   MorexVoiceEngine.ensure(this)
                   callerAnnouncer.start()
                   clapFinder.start()
+                  val filter = IntentFilter(Intent.ACTION_POWER_CONNECTED)
+                  filter.addAction(Intent.ACTION_SCREEN_OFF)
                   ContextCompat.registerReceiver(
                       this,
                       powerReceiver,
-                      IntentFilter(Intent.ACTION_POWER_CONNECTED),
+                      filter,
                       ContextCompat.RECEIVER_EXPORTED
                   )
               }
@@ -1120,11 +1225,15 @@ jobs:
                   } else if (action == ACTION_ORB_SHOW) {
                       appVisible = false
                   }
-                  if (appVisible) {
+                  val holdOrb = System.currentTimeMillis() < captureHold
+                  if (appVisible || holdOrb) {
                       orb.hide()
-                      clapFinder.stop()
                   } else {
                       orb.show()
+                  }
+                  if (appVisible) {
+                      clapFinder.stop()
+                  } else {
                       clapFinder.start()
                   }
                   scheduleNextHour()
@@ -1368,6 +1477,7 @@ jobs:
                   if (t.isEmpty()) return null
 
                   return help(t)
+                      ?: clapStatus(t)
                       ?: kbFact(raw)
                       ?: readOrReplyMessages(ctx, raw, t)
                       ?: battery(ctx, t)
@@ -1379,6 +1489,18 @@ jobs:
                       ?: web(t)
                       ?: settings(t)
                       ?: notes(ctx, raw, t)
+              }
+
+              private fun clapStatus(t: String): CmdResult? {
+                  val asks = t.contains("clap") && (t.contains("working") || t.contains("test") || t.contains("status") || t.contains("check"))
+                  if (!asks || t.split(" ").size > 10) return null
+                  if (!ClapFinderMonitor.active) {
+                      return CmdResult("The clap finder is not running right now. Allow the microphone permission, lock the phone, wait five seconds, then clap three times.")
+                  }
+                  return CmdResult(
+                      "The clap finder is listening. It only works while the screen is off. " +
+                          "The loudest sound it heard just now was level ${ClapFinderMonitor.lastPeak} out of 32000. A clap needs to reach about 5000."
+                  )
               }
 
               private fun readOrReplyMessages(ctx: Context, raw: String, t: String): CmdResult? {
@@ -1406,7 +1528,8 @@ jobs:
                   return CmdResult(
                       "I can call and message your contacts, read and reply to WhatsApp or SMS notifications, announce who is calling, " +
                           "respond when you clap, open apps, set alarms and timers, give directions, take notes, answer offline info about you, " +
-                          "turn the flashlight on and off, change the volume, tell you the time and battery, or describe what the camera sees."
+                          "turn the flashlight on and off, change the volume, tell you the time and battery, describe what the camera sees, " +
+                          "describe what is on your screen, or take a screenshot."
                   )
               }
 
@@ -1699,6 +1822,505 @@ jobs:
           }
           EOF
 
+      - name: Write ScreenCaptureService.kt (screen view and screenshot)
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/ScreenCaptureService.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.speech.tts.TextToSpeech
+          import android.util.Base64
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.ServiceCompat
+          import androidx.core.content.ContextCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+
+          // Lets Morex see the phone screen: "what is on my screen" and "take a screenshot".
+          // Android asks the person to allow screen capture once (the "Start now" button).
+          // After that it stays allowed for 5 minutes of no use, then switches itself off.
+          class ScreenCaptureService : Service() {
+
+              companion object {
+                  const val CHANNEL_ID = "morex_screen_channel"
+                  const val NOTIF_ID = 9203
+                  const val ACTION_START = "com.olamoore.morex.SCREEN_START"
+                  const val ACTION_CAPTURE = "com.olamoore.morex.SCREEN_CAPTURE"
+                  const val ACTION_STOP = "com.olamoore.morex.SCREEN_STOP"
+                  const val EXTRA_RESULT_CODE = "result_code"
+                  const val EXTRA_RESULT_DATA = "result_data"
+                  const val EXTRA_MODE = "mode"
+                  const val EXTRA_QUESTION = "question"
+                  const val MODE_LOOK = "look"
+                  const val MODE_SHOT = "shot"
+
+                  @Volatile
+                  var sessionActive = false
+
+                  private const val IDLE_MS = 300000L
+                  private const val CHAT_URL = "https://moorex-ai.onrender.com/api/chat"
+                  private const val HEALTH_URL = "https://moorex-ai.onrender.com/api/health"
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var projection: MediaProjection? = null
+              private var busy = false
+
+              private val idleStop = Runnable {
+                  releaseProjection()
+                  stopSelf()
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val ch = NotificationChannel(CHANNEL_ID, "MOOREX Screen Access", NotificationManager.IMPORTANCE_LOW).apply {
+                          setShowBadge(false)
+                          enableVibration(false)
+                          setSound(null, null)
+                      }
+                      nm.createNotificationChannel(ch)
+                  }
+              }
+
+              private fun buildNotification(text: String): Notification {
+                  return NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("MOOREX screen access")
+                      .setContentText(text)
+                      .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                      .setSmallIcon(R.drawable.ic_morex)
+                      .setSilent(true)
+                      .setOngoing(true)
+                      .build()
+              }
+
+              private fun goForeground(text: String) {
+                  val notif = buildNotification(text)
+                  try {
+                      ServiceCompat.startForeground(this, NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } catch (_: Exception) {
+                      try { startForeground(NOTIF_ID, notif) } catch (_: Exception) {}
+                  }
+              }
+
+              private fun showText(text: String) {
+                  handler.post {
+                      try {
+                          val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                          nm.notify(NOTIF_ID, buildNotification(text))
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun say(text: String) {
+                  handler.post {
+                      MorexVoiceEngine.speak(this, text, "screen-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH)
+                  }
+              }
+
+              private fun pingOrb() {
+                  try {
+                      val i = Intent(this, HubKeepAliveService::class.java).setAction(HubKeepAliveService.ACTION_ORB_REFRESH)
+                      ContextCompat.startForegroundService(this, i)
+                  } catch (_: Exception) {
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  goForeground("Screen access is on")
+                  if (intent == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val action = intent.action
+                  if (action == ACTION_STOP) {
+                      releaseProjection()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  if (action == ACTION_START) {
+                      val code = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+                      @Suppress("DEPRECATION")
+                      val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                      if (data == null || code == 0 || !setupProjection(code, data)) {
+                          say("Sorry, I could not start screen capture.")
+                          releaseProjection()
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                  }
+
+                  if (action == ACTION_START || action == ACTION_CAPTURE) {
+                      val mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_LOOK
+                      val question = intent.getStringExtra(EXTRA_QUESTION) ?: ""
+                      beginCapture(mode, question)
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun setupProjection(code: Int, data: Intent): Boolean {
+                  releaseProjection()
+                  try {
+                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      val p = mpm.getMediaProjection(code, data)
+                      if (p == null) return false
+                      p.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              handler.post {
+                                  if (projection === p) {
+                                      projection = null
+                                      sessionActive = false
+                                      stopSelf()
+                                  }
+                              }
+                          }
+                      }, handler)
+                      projection = p
+                      sessionActive = true
+                      resetIdle()
+                      return true
+                  } catch (_: Exception) {
+                      return false
+                  }
+              }
+
+              private fun resetIdle() {
+                  handler.removeCallbacks(idleStop)
+                  handler.postDelayed(idleStop, IDLE_MS)
+              }
+
+              private fun releaseProjection() {
+                  val p = projection
+                  projection = null
+                  sessionActive = false
+                  handler.removeCallbacks(idleStop)
+                  try { p?.stop() } catch (_: Exception) {}
+              }
+
+              private fun beginCapture(mode: String, question: String) {
+                  val p = projection
+                  if (p == null) {
+                      say("I lost screen access. Ask me again and I will ask for permission.")
+                      releaseProjection()
+                      stopSelf()
+                      return
+                  }
+                  if (busy) return
+                  busy = true
+                  resetIdle()
+                  // Keep the floating orb out of the picture, and give the talking window time to close
+                  HubKeepAliveService.captureHold = System.currentTimeMillis() + 20000L
+                  pingOrb()
+                  handler.postDelayed({ runCapture(p, mode, question) }, 900L)
+              }
+
+              private fun captureDone() {
+                  HubKeepAliveService.captureHold = 0L
+                  pingOrb()
+                  busy = false
+                  if (projection != null) resetIdle()
+              }
+
+              private fun fail(message: String, dead: Boolean) {
+                  handler.post {
+                      captureDone()
+                      if (dead) {
+                          releaseProjection()
+                          stopSelf()
+                      }
+                  }
+                  say(message)
+              }
+
+              private fun runCapture(p: MediaProjection, mode: String, question: String) {
+                  val real = DisplayMetrics()
+                  try {
+                      val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                      @Suppress("DEPRECATION")
+                      wm.defaultDisplay.getRealMetrics(real)
+                  } catch (_: Exception) {
+                      val dm = resources.displayMetrics
+                      real.widthPixels = dm.widthPixels
+                      real.heightPixels = dm.heightPixels
+                      real.densityDpi = dm.densityDpi
+                  }
+
+                  val fullW = real.widthPixels
+                  val fullH = real.heightPixels
+                  val dpi = real.densityDpi
+                  val longest = maxOf(fullW, fullH)
+                  val scale = if (mode == MODE_SHOT || longest <= 0) 1f else minOf(1f, 1600f / longest.toFloat())
+                  val w = maxOf(2, (fullW * scale).toInt() / 2 * 2)
+                  val h = maxOf(2, (fullH * scale).toInt() / 2 * 2)
+
+                  Thread {
+                      var bmp: Bitmap? = null
+                      var failure = ""
+                      var vd: VirtualDisplay? = null
+                      var reader: ImageReader? = null
+                      val ht = HandlerThread("morex-capture")
+                      try {
+                          ht.start()
+                          val hh = Handler(ht.looper)
+                          val latch = CountDownLatch(1)
+                          val holder = arrayOfNulls<Bitmap>(1)
+                          val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                          reader = r
+                          r.setOnImageAvailableListener({ rd ->
+                              var img: Image? = null
+                              try {
+                                  img = rd.acquireLatestImage()
+                                  if (img != null && holder[0] == null) {
+                                      holder[0] = imageToBitmap(img, w, h)
+                                      latch.countDown()
+                                  }
+                              } catch (_: Exception) {
+                              } finally {
+                                  try { img?.close() } catch (_: Exception) {}
+                              }
+                          }, hh)
+                          vd = p.createVirtualDisplay(
+                              "morex-screen", w, h, dpi,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                              r.surface, null, hh
+                          )
+                          latch.await(4, TimeUnit.SECONDS)
+                          bmp = holder[0]
+                      } catch (e: Exception) {
+                          failure = e.javaClass.simpleName
+                      } finally {
+                          try { vd?.release() } catch (_: Exception) {}
+                          try { reader?.close() } catch (_: Exception) {}
+                          try { ht.quitSafely() } catch (_: Exception) {}
+                      }
+                      processCapture(bmp, failure, mode, question)
+                  }.start()
+              }
+
+              private fun imageToBitmap(img: Image, w: Int, h: Int): Bitmap {
+                  val plane = img.planes[0]
+                  val buffer = plane.buffer
+                  val pixelStride = plane.pixelStride
+                  val rowStride = plane.rowStride
+                  val rowPadding = rowStride - pixelStride * w
+                  val padded = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+                  padded.copyPixelsFromBuffer(buffer)
+                  if (rowPadding == 0) return padded
+                  val cropped = Bitmap.createBitmap(padded, 0, 0, w, h)
+                  padded.recycle()
+                  return cropped
+              }
+
+              private fun looksBlank(b: Bitmap): Boolean {
+                  val stepX = maxOf(1, b.width / 12)
+                  val stepY = maxOf(1, b.height / 20)
+                  var x = stepX / 2
+                  while (x < b.width) {
+                      var y = stepY / 2
+                      while (y < b.height) {
+                          val c = b.getPixel(x, y)
+                          if ((c and 0x00FFFFFF) != 0) return false
+                          y += stepY
+                      }
+                      x += stepX
+                  }
+                  return true
+              }
+
+              // Runs on the worker thread
+              private fun processCapture(bmp: Bitmap?, failure: String, mode: String, question: String) {
+                  if (bmp == null) {
+                      if (failure.isNotEmpty()) {
+                          fail("Screen access has expired. Ask me again and tap start now.", true)
+                      } else {
+                          fail("Sorry, I could not capture the screen.", false)
+                      }
+                      return
+                  }
+
+                  if (looksBlank(bmp)) {
+                      bmp.recycle()
+                      fail("The screen looks completely black. If an app is open, it may block screen capture.", false)
+                      return
+                  }
+
+                  if (mode == MODE_SHOT) {
+                      val ok = saveScreenshot(bmp)
+                      bmp.recycle()
+                      handler.post { captureDone() }
+                      if (ok) {
+                          showText("Screenshot saved in Pictures, Morex folder.")
+                          say("Screenshot saved. You will find it in your gallery, in the Morex folder.")
+                      } else {
+                          say("Sorry, I could not save the screenshot.")
+                      }
+                      return
+                  }
+
+                  val b64 = encodeJpeg(bmp)
+                  bmp.recycle()
+                  handler.post { captureDone() }
+
+                  val said = question.trim()
+                  val prompt = "This is a screenshot of my phone screen. " +
+                      (if (said.isNotEmpty()) "I asked: \"" + said + "\". " else "") +
+                      "Reply in at most three short spoken sentences, plain text only, no markdown. " +
+                      "Say which app or page is open and what matters on it. If I asked you to read it, read the main text."
+
+                  try {
+                      val answer = askServer(prompt, b64)
+                      val clean = answer.replace(Regex("[*#`_>]+"), " ").replace(Regex("\\s+"), " ").trim()
+                      showText(clean.take(800))
+                      say(speakable(clean))
+                  } catch (e: Exception) {
+                      val em = e.message ?: ""
+                      showText("Could not reach Morex: " + em.take(60))
+                      say("Sorry, I could not reach Morex to look at your screen.")
+                  }
+              }
+
+              private fun encodeJpeg(bmp: Bitmap): String {
+                  val bos = ByteArrayOutputStream()
+                  bmp.compress(Bitmap.CompressFormat.JPEG, 75, bos)
+                  return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+              }
+
+              private fun speakable(clean: String): String {
+                  val parts = Regex("(?<=[.!?])\\s+").split(clean)
+                  val sb = StringBuilder()
+                  var n = 0
+                  for (s in parts) {
+                      if (n >= 4) break
+                      if (n > 0 && sb.length + s.length > 520) break
+                      if (sb.isNotEmpty()) sb.append(' ')
+                      sb.append(s)
+                      n++
+                  }
+                  var out = sb.toString()
+                  if (out.length > 560) out = out.substring(0, 560).trimEnd() + "..."
+                  return out
+              }
+
+              private fun askServer(prompt: String, b64: String): String {
+                  // Free hosting sleeps: wake the server first
+                  try {
+                      val hc = URL(HEALTH_URL).openConnection() as HttpURLConnection
+                      hc.connectTimeout = 10000
+                      hc.readTimeout = 30000
+                      hc.responseCode
+                      hc.disconnect()
+                  } catch (_: Exception) {
+                  }
+
+                  val messages = JSONArray().put(JSONObject().put("role", "user").put("content", prompt))
+                  val body = JSONObject().put("messages", messages).put("language", "English")
+                  val att = JSONObject().put("name", "screen.jpg").put("mime", "image/jpeg").put("data", b64)
+                  body.put("attachments", JSONArray().put(att))
+
+                  val conn = URL(CHAT_URL).openConnection() as HttpURLConnection
+                  conn.requestMethod = "POST"
+                  conn.connectTimeout = 15000
+                  conn.readTimeout = 60000
+                  conn.doOutput = true
+                  conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                  conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                  val code = conn.responseCode
+                  if (code !in 200..299) {
+                      conn.disconnect()
+                      throw Exception("HTTP " + code)
+                  }
+                  val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                  conn.disconnect()
+                  val answer = JSONObject(text).optString("answer", "")
+                  if (answer.isBlank()) throw Exception("Empty answer")
+                  return answer
+              }
+
+              private fun saveScreenshot(bmp: Bitmap): Boolean {
+                  val name = "Morex_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".png"
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val values = ContentValues()
+                          values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                          values.put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                          values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Morex")
+                          values.put(MediaStore.Images.Media.IS_PENDING, 1)
+                          val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                          if (uri == null) return false
+                          val out = contentResolver.openOutputStream(uri)
+                          if (out == null) return false
+                          out.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                          val done = ContentValues()
+                          done.put(MediaStore.Images.Media.IS_PENDING, 0)
+                          contentResolver.update(uri, done, null, null)
+                          return true
+                      } else {
+                          val base = getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                          if (base == null) return false
+                          val dir = File(base, "Morex")
+                          dir.mkdirs()
+                          FileOutputStream(File(dir, name)).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                          return true
+                      }
+                  } catch (_: Exception) {
+                      return false
+                  }
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(idleStop)
+                  releaseProjection()
+                  HubKeepAliveService.captureHold = 0L
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+
       - name: Write VoiceActivity.kt, morex-native.js, HubBridge.kt, and MainActivity.kt
         run: |
           set -e
@@ -1706,12 +2328,15 @@ jobs:
           package com.olamoore.morex
 
           import android.Manifest
+          import android.app.Activity
+          import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Bitmap
           import android.graphics.BitmapFactory
           import android.graphics.Color
           import android.graphics.Matrix
+          import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Bundle
           import android.os.Handler
@@ -1766,6 +2391,8 @@ jobs:
               private var photoRead = false
               private var replyFlow = false
               private var stage = 0   // 0 = normal, 1 = waiting for yes/no, 2 = waiting for the reply text
+              private var pendingScreenMode = ""
+              private var pendingScreenRaw = ""
 
               private val handler = Handler(Looper.getMainLooper())
 
@@ -1774,6 +2401,11 @@ jobs:
 
               private val photoLauncher =
                   registerForActivityResult(ActivityResultContracts.TakePicture()) { ok -> onPhotoTaken(ok) }
+
+              private val screenPermLauncher =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+                      onScreenPermResult(res.resultCode, res.data)
+                  }
 
               private val seeRegex = Regex(
                   "^(what (do|can) you see|what am i looking at|what('s| is) (this|that|in front of me)|" +
@@ -1804,6 +2436,8 @@ jobs:
                           permLauncher.launch(pendingPerms)
                       }
                       "photo" -> launchCamera()
+                      "screen_perm" -> launchScreenPermission()
+                      "screen_go" -> screenGo()
                       "open" -> {
                           val launch = pendingLaunch
                           pendingLaunch = null
@@ -1973,6 +2607,19 @@ jobs:
                       return true
                   }
 
+                  if (isScreenStop(t)) {
+                      try {
+                          startService(Intent(this, ScreenCaptureService::class.java).setAction(ScreenCaptureService.ACTION_STOP))
+                      } catch (_: Exception) {}
+                      sayAndFinish("Okay, I stopped looking at your screen.")
+                      return true
+                  }
+
+                  val screenMode = screenModeFor(t)
+                  if (screenMode != null) {
+                      return startScreen(raw, screenMode)
+                  }
+
                   if (seeRegex.containsMatchIn(t)) {
                       return startVision(raw, t.startsWith("read") || t.startsWith("scan"))
                   }
@@ -2016,6 +2663,114 @@ jobs:
 
                   return handleContactCommand(raw)
               }
+
+              // ---------- Screen view and screenshot ----------
+
+              private fun isScreenStop(t: String): Boolean {
+                  if (!t.contains("screen")) return false
+                  val stopWord = t.startsWith("stop") || t.startsWith("end") || t.startsWith("disable") ||
+                      t.startsWith("cancel") || t.startsWith("turn off") || t.startsWith("switch off")
+                  val target = t.contains("access") || t.contains("watching") || t.contains("viewing") ||
+                      t.contains("looking") || t.contains("sharing") || t.contains("capture") || t.contains("cast")
+                  return stopWord && target
+              }
+
+              // Returns "shot" for a screenshot, "look" for describing the screen, or null when it is not a screen request
+              private fun screenModeFor(t: String): String? {
+                  if (t.split(" ").size > 14) return null
+
+                  if (t.contains("screenshot") || t.contains("screen shot")) {
+                      val verb = t.startsWith("take") || t.startsWith("capture") || t.startsWith("grab") ||
+                          t.startsWith("snap") || t.startsWith("make") || t.startsWith("get") ||
+                          t.startsWith("screenshot") || t.startsWith("please") || t.startsWith("can you") ||
+                          t.startsWith("could you") || t.startsWith("do a")
+                      return if (verb) ScreenCaptureService.MODE_SHOT else null
+                  }
+
+                  if (!t.contains("screen")) return null
+
+                  if (t.startsWith("capture") || t.startsWith("snap") || t.contains("picture of") || t.contains("photo of")) {
+                      return ScreenCaptureService.MODE_SHOT
+                  }
+
+                  val notScreenView = listOf("brightness", "timeout", "lock", "rotate", "rotation", "record", "mirror", "saver", "off")
+                  if (notScreenView.any { t.contains(it) }) return null
+
+                  val viewWords = listOf("look", "see", "view", "check", "describe", "read", "scan", "summar", "explain", "analy", "what", "tell me", "show me")
+                  if (viewWords.any { t.contains(it) }) return ScreenCaptureService.MODE_LOOK
+                  return null
+              }
+
+              private fun startScreen(raw: String, mode: String): Boolean {
+                  pendingScreenMode = mode
+                  pendingScreenRaw = raw
+                  orbView.mode = 3
+                  if (ScreenCaptureService.sessionActive) {
+                      if (mode == ScreenCaptureService.MODE_SHOT) {
+                          label.text = "Taking a screenshot."
+                          screenGo()
+                      } else {
+                          label.text = "Looking at your screen."
+                          MorexVoiceEngine.speak(this, "Okay, looking.", "screen_go")
+                      }
+                  } else {
+                      val say = "I need permission to see your screen. Tap start now."
+                      label.text = say
+                      MorexVoiceEngine.speak(this, say, "screen_perm")
+                  }
+                  return true
+              }
+
+              private fun launchScreenPermission() {
+                  if (finished) return
+                  try {
+                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      screenPermLauncher.launch(mpm.createScreenCaptureIntent())
+                  } catch (_: Exception) {
+                      sayAndFinish("Sorry, screen capture is not available on this phone.")
+                  }
+              }
+
+              private fun onScreenPermResult(resultCode: Int, data: Intent?) {
+                  if (finished) return
+                  if (resultCode != Activity.RESULT_OK || data == null) {
+                      sayAndFinish("Okay, I will not look at your screen.")
+                      return
+                  }
+                  val i = Intent(this, ScreenCaptureService::class.java).apply {
+                      action = ScreenCaptureService.ACTION_START
+                      putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                      putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+                      putExtra(ScreenCaptureService.EXTRA_MODE, pendingScreenMode)
+                      putExtra(ScreenCaptureService.EXTRA_QUESTION, pendingScreenRaw)
+                  }
+                  try {
+                      ContextCompat.startForegroundService(this, i)
+                  } catch (_: Exception) {
+                      sayAndFinish("Sorry, I could not start screen capture.")
+                      return
+                  }
+                  // Close this window so it is not in the picture
+                  finishQuiet()
+              }
+
+              private fun screenGo() {
+                  if (finished) return
+                  val i = Intent(this, ScreenCaptureService::class.java).apply {
+                      action = ScreenCaptureService.ACTION_CAPTURE
+                      putExtra(ScreenCaptureService.EXTRA_MODE, pendingScreenMode)
+                      putExtra(ScreenCaptureService.EXTRA_QUESTION, pendingScreenRaw)
+                  }
+                  try {
+                      ContextCompat.startForegroundService(this, i)
+                  } catch (_: Exception) {
+                      sayAndFinish("Sorry, I could not capture the screen.")
+                      return
+                  }
+                  finishQuiet()
+              }
+
+              // ---------- End of screen view and screenshot ----------
 
               private fun handleYesNo(text: String) {
                   val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
@@ -2968,7 +3723,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.4 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.5 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -3102,7 +3857,7 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v3.4
+      - name: Build MOOREX Hub APK v3.5
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -3121,17 +3876,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v3.4 Artifact
+      - name: Upload MOOREX Hub v3.5 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v3.4-APK
+          name: MOOREX-Hub-v3.5-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v3.4
+      - name: Publish Release v3.5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.4.apk
-          gh release create "hub-v3-4-${{ github.run_number }}" MOOREX-Hub-v3.4.apk \
-            --title "MOOREX Hub APK v3.4 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v3.4: clap finder now only listens while the screen is off and only reacts to real claps (not taps or button presses); app opens Notification access settings automatically if it is off. Plus all v3.3 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.5.apk
+          gh release create "hub-v3-5-${{ github.run_number }}" MOOREX-Hub-v3.5.apk \
+            --title "MOOREX Hub APK v3.5 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.5: new screen view (say 'what is on my screen') and voice screenshot (say 'take a screenshot'); clap finder is now much easier to trigger, keeps the microphone awake while the screen is off, and can be checked by voice ('is the clap finder working'). Plus all v3.4 features."
