@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v3.6
+name: Build MOOREX Hub APK v3.7
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 36
-                  versionName = "3.6"
+                  versionCode = 37
+                  versionName = "3.7"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -144,6 +144,10 @@ jobs:
               <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+              <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
               <uses-feature android:name="android.hardware.camera" android:required="false" />
               <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -183,7 +187,7 @@ jobs:
                       android:name=".ScreenCaptureService"
                       android:enabled="true"
                       android:exported="false"
-                      android:foregroundServiceType="mediaProjection" />
+                      android:foregroundServiceType="mediaProjection|microphone" />
 
                   <service
                       android:name=".MorexNotificationListener"
@@ -231,6 +235,18 @@ jobs:
                       android:taskAffinity=""
                       android:excludeFromRecents="true"
                       android:configChanges="orientation|screenSize|keyboardHidden" />
+
+                  <activity
+                      android:name=".SettingsActivity"
+                      android:exported="true"
+                      android:label="MOOREX Settings"
+                      android:icon="@drawable/ic_morex"
+                      android:theme="@style/Theme.Morex">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
 
                   <provider
                       android:name="androidx.core.content.FileProvider"
@@ -390,8 +406,11 @@ jobs:
                       return
                   }
                   val engine = tts ?: return
-                  if (rate != null) engine.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
-                  if (pitch != null) engine.setPitch(pitch.coerceIn(0.5f, 2.0f))
+                  val sp = ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+                  val useRate = rate ?: sp.getFloat("speech_rate", 1.0f)
+                  val usePitch = pitch ?: sp.getFloat("speech_pitch", 1.0f)
+                  engine.setSpeechRate(useRate.coerceIn(0.5f, 2.0f))
+                  engine.setPitch(usePitch.coerceIn(0.5f, 2.0f))
                   engine.speak(text, queueMode, null, utteranceId)
               }
 
@@ -501,6 +520,7 @@ jobs:
                   ClapFinderMonitor.pauseFor(6000L)
 
                   if (item.packageName !in supportedPackages) return
+                  if (!getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("read_messages", true)) return
                   val notif = item.notification ?: return
                   if (notif.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
                   val extras = notif.extras ?: return
@@ -1008,6 +1028,8 @@ jobs:
                   const val ACTION_ORB_SHOW = "com.olamoore.morex.ACTION_ORB_SHOW"
                   const val ACTION_ORB_HIDE = "com.olamoore.morex.ACTION_ORB_HIDE"
                   const val ACTION_CLAP_TOGGLE = "com.olamoore.morex.ACTION_CLAP_TOGGLE"
+                  const val ACTION_CONVO_ON = "com.olamoore.morex.ACTION_CONVO_ON"
+                  const val ACTION_CONVO_OFF = "com.olamoore.morex.ACTION_CONVO_OFF"
 
                   const val QUIET_START_HOUR = 23
                   const val QUIET_END_HOUR = 6
@@ -1017,6 +1039,7 @@ jobs:
 
               private var lastChargeSpoken = 0L
               private var appVisible = false
+              private var convoHold = false
 
               private val orb by lazy { OrbOverlay(this) { onOrbTap() } }
               private val callerAnnouncer by lazy { CallerAnnouncer(this) }
@@ -1066,7 +1089,7 @@ jobs:
                       PendingIntent.getService(this, 78, clapIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v3.6 Ready")
+                      .setContentTitle("MOOREX AI Hub v3.7 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -1101,6 +1124,14 @@ jobs:
               }
 
               private fun onOrbTap() {
+                  if (ScreenCaptureService.watching) {
+                      if (MorexVoiceEngine.isSpeaking()) {
+                          MorexVoiceEngine.stop()
+                      } else {
+                          ScreenCaptureService.command(this, ScreenCaptureService.ACT_UNWATCH, "")
+                      }
+                      return
+                  }
                   if (MorexVoiceEngine.isSpeaking()) {
                       MorexVoiceEngine.stop()
                       return
@@ -1113,6 +1144,7 @@ jobs:
               }
 
               private fun speakTime() {
+                  if (!getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("hourly_time", true)) return
                   val cal = Calendar.getInstance()
                   cal.add(Calendar.MINUTE, 30)
                   val hour24 = cal.get(Calendar.HOUR_OF_DAY)
@@ -1177,6 +1209,8 @@ jobs:
                   if (action == ACTION_CLAP_TOGGLE) {
                       toggleClap()
                   }
+                  if (action == ACTION_CONVO_ON) convoHold = true
+                  if (action == ACTION_CONVO_OFF) convoHold = false
                   if (action == ACTION_HOURLY) {
                       speakTime()
                   }
@@ -1187,9 +1221,12 @@ jobs:
                   }
                   if (appVisible) {
                       orb.hide()
-                      clapFinder.stop()
                   } else {
                       orb.show()
+                  }
+                  if (appVisible || convoHold) {
+                      clapFinder.stop()
+                  } else {
                       clapFinder.start()
                   }
                   scheduleNextHour()
@@ -1236,8 +1273,9 @@ jobs:
                   if (orb != null) return
                   if (!Settings.canDrawOverlays(ctx)) return
 
-                  val size = dp(64)
+                  val size = dp(72)
                   val root = OrbView(ctx)
+                  root.followBus = true
                   root.alpha = 0.95f
 
                   val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1319,12 +1357,24 @@ jobs:
           import android.content.Context
           import android.graphics.Canvas
           import android.graphics.Paint
+          import android.graphics.RadialGradient
+          import android.graphics.RectF
+          import android.graphics.Shader
           import android.graphics.SweepGradient
           import android.os.SystemClock
           import android.view.View
+          import kotlin.math.abs
+          import kotlin.math.cos
           import kotlin.math.sin
 
-          // mode: 0 = idle, 1 = listening, 2 = thinking, 3 = speaking
+          // Shared live state for the floating orb: 0 = idle, 1 = listening, 2 = thinking, 3 = speaking
+          object OrbBus {
+              @Volatile
+              var mode = 0
+          }
+
+          // Glass sphere with a rotating light ring. The centre shows the state:
+          // breathing core (idle), equaliser bars (listening), orbiting dots (thinking), voice wave (speaking).
           class OrbView(ctx: Context) : View(ctx) {
 
               var mode: Int = 0
@@ -1333,22 +1383,58 @@ jobs:
                       invalidate()
                   }
 
+              var followBus: Boolean = false
+
+              private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val spherePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+              private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeCap = Paint.Cap.ROUND
+              }
               private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-              private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-              private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+              private val rect = RectF()
 
-              private var sweep: SweepGradient? = null
-              private var sweepAccent = 0
+              private var cachedW = 0
+              private var cachedAccent = 0
+              private var glowShader: Shader? = null
+              private var sphereShader: Shader? = null
+              private var sweepShader: Shader? = null
 
-              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-                  super.onSizeChanged(w, h, oldw, oldh)
-                  sweep = null
+              private fun withAlpha(c: Int, a: Int): Int = (c and 0x00FFFFFF) or (a.coerceIn(0, 255) shl 24)
+
+              private fun ensureShaders(cx: Float, cy: Float, r: Float, accent: Int, accent2: Int) {
+                  if (cachedW == width && cachedAccent == accent && glowShader != null) return
+                  cachedW = width
+                  cachedAccent = accent
+                  glowShader = RadialGradient(
+                      cx, cy, r,
+                      intArrayOf(withAlpha(accent, 255), withAlpha(accent, 0)),
+                      floatArrayOf(0.60f, 1f), Shader.TileMode.CLAMP
+                  )
+                  sphereShader = RadialGradient(
+                      cx - r * 0.22f, cy - r * 0.30f, r * 0.95f,
+                      intArrayOf(0xFF22365F.toInt(), 0xFF0C1630.toInt(), 0xFF050914.toInt()),
+                      floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+                  )
+                  sweepShader = SweepGradient(
+                      cx, cy,
+                      intArrayOf(withAlpha(accent2, 0), withAlpha(accent, 230), withAlpha(accent, 255)),
+                      floatArrayOf(0f, 0.75f, 1f)
+                  )
               }
 
-              private fun ensureShader(cx: Float, cy: Float, accent: Int) {
-                  if (sweep == null || sweepAccent != accent) {
-                      sweep = SweepGradient(cx, cy, accent and 0x00FFFFFF, accent)
-                      sweepAccent = accent
+              private fun drawBars(canvas: Canvas, cx: Float, cy: Float, r: Float, count: Int, spacing: Float, maxH: Float, speed: Double, now: Long, wave: Boolean) {
+                  val half = (count - 1) / 2f
+                  val barW = r * 0.07f
+                  for (i in 0 until count) {
+                      var amp = abs(sin(now / speed + i * 0.8))
+                      if (wave) amp *= (0.55 + 0.45 * abs(sin(now / 420.0 + i)))
+                      val weight = 1f - abs(i - half) / (half + 1f) * 0.5f
+                      val bh = r * (0.07f + maxH * amp.toFloat() * weight)
+                      val x = cx + (i - half) * spacing
+                      rect.set(x - barW / 2f, cy - bh / 2f, x + barW / 2f, cy + bh / 2f)
+                      canvas.drawRoundRect(rect, barW / 2f, barW / 2f, fillPaint)
                   }
               }
 
@@ -1361,48 +1447,94 @@ jobs:
                   val cx = w / 2f
                   val cy = h / 2f
                   val r = minOf(w, h) / 2f
-
+                  val m = if (followBus) OrbBus.mode else mode
                   val now = SystemClock.uptimeMillis()
-                  val period = when (mode) {
-                      1 -> 1300L
-                      2 -> 750L
-                      3 -> 1000L
-                      else -> 3000L
-                  }
-                  val angle = (now % period).toFloat() / period.toFloat() * 360f
-                  val pulse = ((sin(now / 450.0) + 1.0) / 2.0).toFloat()
-                  val accent = when (mode) {
+
+                  val accent = when (m) {
                       1 -> 0xFFFFB020.toInt()
                       2 -> 0xFF8AB4FF.toInt()
+                      3 -> 0xFF35F0C0.toInt()
                       else -> 0xFF2EE6A8.toInt()
                   }
+                  val accent2 = when (m) {
+                      1 -> 0xFFFF6A00.toInt()
+                      2 -> 0xFF4F7CFF.toInt()
+                      3 -> 0xFF2D9CFF.toInt()
+                      else -> 0xFF0FA5A0.toInt()
+                  }
+                  ensureShaders(cx, cy, r, accent, accent2)
+                  val breathe = ((sin(now / 900.0) + 1.0) / 2.0).toFloat()
 
-                  fillPaint.color = 0xF2050914.toInt()
-                  canvas.drawCircle(cx, cy, r * 0.97f, fillPaint)
+                  // soft halo
+                  glowPaint.shader = glowShader
+                  glowPaint.alpha = (45 + 75 * breathe).toInt() + (if (m == 0) 0 else 25)
+                  canvas.drawCircle(cx, cy, r, glowPaint)
 
-                  val glowAlpha = (28 + 60 * pulse).toInt()
-                  glowPaint.color = (accent and 0x00FFFFFF) or (glowAlpha shl 24)
-                  canvas.drawCircle(cx, cy, r * (0.50f + 0.12f * pulse), glowPaint)
+                  // glass sphere
+                  spherePaint.shader = sphereShader
+                  canvas.drawCircle(cx, cy, r * 0.80f, spherePaint)
 
-                  val stroke = r * 0.11f
-                  ringPaint.strokeWidth = stroke
+                  rimPaint.strokeWidth = r * 0.02f
+                  rimPaint.color = withAlpha(0xFFFFFFFF.toInt(), 48)
+                  canvas.drawCircle(cx, cy, r * 0.80f, rimPaint)
 
-                  ringPaint.shader = null
-                  ringPaint.color = (accent and 0x00FFFFFF) or (0x55 shl 24)
-                  canvas.drawCircle(cx, cy, r - stroke, ringPaint)
+                  // glass highlight
+                  arcPaint.shader = null
+                  arcPaint.strokeWidth = r * 0.035f
+                  arcPaint.color = withAlpha(0xFFFFFFFF.toInt(), 110)
+                  rect.set(cx - r * 0.70f, cy - r * 0.70f, cx + r * 0.70f, cy + r * 0.70f)
+                  canvas.drawArc(rect, 205f, 55f, false, arcPaint)
 
-                  ensureShader(cx, cy, accent)
-                  ringPaint.shader = sweep
+                  // rotating light ring
+                  val period = when (m) {
+                      1 -> 2600L
+                      2 -> 1100L
+                      3 -> 1800L
+                      else -> 5200L
+                  }
+                  val angle = (now % period).toFloat() / period.toFloat() * 360f
+                  arcPaint.strokeWidth = r * 0.075f
+                  arcPaint.shader = sweepShader
+                  rect.set(cx - r * 0.89f, cy - r * 0.89f, cx + r * 0.89f, cy + r * 0.89f)
                   canvas.save()
                   canvas.rotate(angle, cx, cy)
-                  canvas.drawCircle(cx, cy, r - stroke, ringPaint)
+                  canvas.drawArc(rect, 0f, 270f, false, arcPaint)
                   canvas.restore()
-                  ringPaint.shader = null
+                  arcPaint.shader = null
 
+                  // thin counter-rotating arc
+                  arcPaint.strokeWidth = r * 0.025f
+                  arcPaint.color = withAlpha(accent, 120)
+                  rect.set(cx - r * 0.64f, cy - r * 0.64f, cx + r * 0.64f, cy + r * 0.64f)
+                  canvas.save()
+                  canvas.rotate(-angle * 1.6f, cx, cy)
+                  canvas.drawArc(rect, 0f, 110f, false, arcPaint)
+                  canvas.restore()
+
+                  // centre
                   fillPaint.color = accent
-                  canvas.drawCircle(cx, cy, r * (0.13f + 0.04f * pulse), fillPaint)
+                  when (m) {
+                      1 -> drawBars(canvas, cx, cy, r, 5, r * 0.15f, 0.34f, 170.0, now, false)
+                      3 -> drawBars(canvas, cx, cy, r, 7, r * 0.115f, 0.40f, 130.0, now, true)
+                      2 -> {
+                          for (i in 0 until 3) {
+                              val a = now / 380.0 + i * 2.094
+                              val x = cx + cos(a).toFloat() * r * 0.30f
+                              val y = cy + sin(a).toFloat() * r * 0.30f
+                              fillPaint.alpha = (120 + 135 * ((sin(a * 2.0) + 1.0) / 2.0)).toInt()
+                              canvas.drawCircle(x, y, r * 0.065f, fillPaint)
+                          }
+                          fillPaint.alpha = 255
+                      }
+                      else -> {
+                          canvas.drawCircle(cx, cy, r * (0.10f + 0.03f * breathe), fillPaint)
+                          rimPaint.strokeWidth = r * 0.02f
+                          rimPaint.color = withAlpha(accent, (130 * (1f - breathe)).toInt())
+                          canvas.drawCircle(cx, cy, r * (0.17f + 0.12f * breathe), rimPaint)
+                      }
+                  }
 
-                  postInvalidateDelayed(if (mode == 0) 66L else 33L)
+                  postInvalidateDelayed(if (m == 0) 50L else 33L)
               }
           }
           EOF
@@ -1412,8 +1544,20 @@ jobs:
 
           import android.content.Context
           import android.content.Intent
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.AlarmManager
+          import android.app.NotificationManager
+          import android.app.PendingIntent
           import android.content.IntentFilter
+          import android.content.pm.PackageManager
           import android.hardware.camera2.CameraCharacteristics
+          import android.location.Location
+          import android.location.LocationManager
+          import androidx.core.content.ContextCompat
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Calendar
           import android.hardware.camera2.CameraManager
           import android.media.AudioManager
           import android.net.Uri
@@ -1424,7 +1568,12 @@ jobs:
           import org.json.JSONObject
           import java.util.Locale
 
-          class CmdResult(val say: String, val launch: Intent? = null)
+          class CmdResult(
+              val say: String,
+              val launch: Intent? = null,
+              val needPerms: Array<String>? = null,
+              val task: (() -> String)? = null
+          )
 
           object DeviceCommands {
 
@@ -1437,17 +1586,279 @@ jobs:
                       ?: kbFact(raw)
                       ?: calculator(t)
                       ?: lists(ctx, t)
+                      ?: safety(ctx, t)
                       ?: readOrReplyMessages(ctx, raw, t)
                       ?: battery(ctx, t)
                       ?: torch(ctx, t)
                       ?: volume(ctx, t)
                       ?: timer(t)
                       ?: focus(t)
+                      ?: location(ctx, t)
+                      ?: brightness(ctx, t)
+                      ?: dnd(ctx, t)
+                      ?: ringer(ctx, t)
+                      ?: prayer(ctx, t)
                       ?: alarm(t)
                       ?: navigate(ctx, t)
                       ?: web(t)
                       ?: settings(t)
                       ?: notes(ctx, raw, t)
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun bestLocation(ctx: Context): Location? {
+                  val fine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                  val coarse = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                  if (!fine && !coarse) return null
+                  val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  var best: Location? = null
+                  for (prov in lm.getProviders(true)) {
+                      val l = (try { lm.getLastKnownLocation(prov) } catch (_: Exception) { null }) ?: continue
+                      if (best == null || l.accuracy < best.accuracy) best = l
+                  }
+                  return best
+              }
+
+              fun locationLink(ctx: Context): String? {
+                  val l = bestLocation(ctx) ?: return null
+                  return "https://maps.google.com/?q=" + l.latitude + "," + l.longitude
+              }
+
+              private fun hasLocationPermission(ctx: Context): Boolean {
+                  return ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                      ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+              }
+
+              private fun location(ctx: Context, t: String): CmdResult? {
+                  val share = Regex("^(please )?(share|send) (my )?(current )?location").containsMatchIn(t)
+                  val where = Regex("^(please )?(where am i|what is my location|what's my location|tell me my location)").containsMatchIn(t)
+                  if (!share && !where) return null
+
+                  if (!hasLocationPermission(ctx)) {
+                      return CmdResult(
+                          "I need permission to use your location.",
+                          null,
+                          arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                      )
+                  }
+                  val loc = bestLocation(ctx)
+                      ?: return CmdResult("I could not find your location yet. Open Google Maps once, then ask me again.")
+                  val lat = loc.latitude
+                  val lon = loc.longitude
+
+                  if (share) {
+                      val send = Intent(Intent.ACTION_SEND)
+                      send.type = "text/plain"
+                      send.putExtra(Intent.EXTRA_TEXT, "My location: https://maps.google.com/?q=" + lat + "," + lon)
+                      val chooser = Intent.createChooser(send, "Share my location")
+                      return CmdResult("Opening share options with your location.", chooser)
+                  }
+                  return CmdResult("Finding where you are.", null, null) {
+                      try {
+                          @Suppress("DEPRECATION")
+                          val list = android.location.Geocoder(ctx, Locale.getDefault()).getFromLocation(lat, lon, 1)
+                          val a = if (list != null && list.isNotEmpty()) list[0] else null
+                          if (a != null) {
+                              "You are near " + (a.getAddressLine(0) ?: "this location") + "."
+                          } else {
+                              "I found your position but not the address."
+                          }
+                      } catch (_: Exception) {
+                          "I could not get the address right now. Please check your internet."
+                      }
+                  }
+              }
+
+              private fun brightness(ctx: Context, t: String): CmdResult? {
+                  if (!t.contains("brightness")) return null
+                  val cr = ctx.contentResolver
+                  val cur = try { Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, 128) } catch (_: Exception) { 128 }
+                  val number = Regex("(\\d{1,3})").find(t)?.groupValues?.get(1)?.toIntOrNull()
+                  val target: Int
+                  val msg: String
+                  if (t.contains("max") || t.contains("full")) {
+                      target = 255
+                      msg = "Brightness at maximum."
+                  } else if (t.contains("minimum") || t.contains("lowest")) {
+                      target = 10
+                      msg = "Brightness at minimum."
+                  } else if (number != null && (t.contains("set") || t.contains(" to "))) {
+                      val pct = number.coerceIn(1, 100)
+                      target = (255 * pct / 100).coerceIn(5, 255)
+                      msg = "Brightness set to " + pct + " percent."
+                  } else if (t.contains("up") || t.contains("increase") || t.contains("raise") || t.contains("brighter")) {
+                      target = (cur + 60).coerceAtMost(255)
+                      msg = "Brightness up."
+                  } else if (t.contains("down") || t.contains("lower") || t.contains("decrease") || t.contains("dim")) {
+                      target = (cur - 60).coerceAtLeast(5)
+                      msg = "Brightness down."
+                  } else {
+                      return null
+                  }
+                  if (!Settings.System.canWrite(ctx)) {
+                      val i = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + ctx.packageName))
+                      return CmdResult("I need permission to change settings. Please allow Morex, then ask me again.", i)
+                  }
+                  try {
+                      Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                      Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, target)
+                  } catch (_: Exception) {
+                      return CmdResult("Sorry, I could not change the brightness.")
+                  }
+                  return CmdResult(msg)
+              }
+
+              private fun policyIntent(): Intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+
+              private fun dnd(ctx: Context, t: String): CmdResult? {
+                  val mentions = t.contains("do not disturb") || t.contains("don't disturb") || t.contains("dnd")
+                  if (!mentions) return null
+                  val words = t.split(" ")
+                  val off = words.contains("off") || t.contains("disable") || t.contains("stop")
+                  val on = words.contains("on") || t.contains("enable") || t.contains("start") || t.contains("activate")
+                  if (!off && !on) return null
+                  val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (!nm.isNotificationPolicyAccessGranted) {
+                      return CmdResult("I need Do Not Disturb access. Please allow Morex, then ask me again.", policyIntent())
+                  }
+                  return try {
+                      if (off) {
+                          nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                          CmdResult("Do Not Disturb is off.")
+                      } else {
+                          nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                          CmdResult("Do Not Disturb is on.")
+                      }
+                  } catch (_: Exception) {
+                      CmdResult("Sorry, I could not change Do Not Disturb.")
+                  }
+              }
+
+              private fun ringer(ctx: Context, t: String): CmdResult? {
+                  val silent = t.contains("silent")
+                  val vib = t.contains("vibrat")
+                  val normal = t.contains("normal mode") || t.contains("ring mode") || t.contains("loud mode") || t.contains("sound mode")
+                  if (!(silent || vib || normal)) return null
+                  if (t.split(" ").size > 8) return null
+                  val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  try {
+                      if (silent) {
+                          val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                          if (!nm.isNotificationPolicyAccessGranted) {
+                              return CmdResult("I need Do Not Disturb access to use silent mode. Please allow Morex, then ask me again.", policyIntent())
+                          }
+                          am.ringerMode = AudioManager.RINGER_MODE_SILENT
+                          return CmdResult("Your phone is on silent.")
+                      }
+                      if (vib) {
+                          am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                          return CmdResult("Your phone is on vibrate.")
+                      }
+                      am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                      return CmdResult("Your phone is back to normal ringing.")
+                  } catch (_: Exception) {
+                      return CmdResult("Sorry, I could not change the sound mode.")
+                  }
+              }
+
+              private fun safetyPending(ctx: Context): PendingIntent {
+                  val i = Intent(ctx, VoiceActivity::class.java)
+                  i.putExtra("safety_flow", true)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  return PendingIntent.getActivity(ctx, 91, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+              }
+
+              private fun safety(ctx: Context, t: String): CmdResult? {
+                  if (t.contains("cancel") && (t.contains("safety") || t.contains("check on me"))) {
+                      val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      try { am.cancel(safetyPending(ctx)) } catch (_: Exception) {}
+                      return CmdResult("Safety check cancelled.")
+                  }
+                  val m = Regex("(?:check on me|check up on me|safety check|safety timer)(?: in| after| for)?\\s*(\\d+)\\s*(minute|minutes|min|mins|hour|hours|hr|hrs)").find(t)
+                      ?: return null
+                  val n = m.groupValues[1].toIntOrNull() ?: return null
+                  val unit = m.groupValues[2]
+                  val mins = if (unit.startsWith("h")) n * 60 else n
+                  if (mins <= 0 || mins > 720) return CmdResult("Please choose between 1 minute and 12 hours.")
+                  val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val pi = safetyPending(ctx)
+                  val at = System.currentTimeMillis() + mins * 60000L
+                  try {
+                      am.setAlarmClock(AlarmManager.AlarmClockInfo(at, pi), pi)
+                  } catch (_: Exception) {
+                      return CmdResult("Sorry, I could not set the safety check.")
+                  }
+                  val whenText = if (mins % 60 == 0 && mins >= 60) {
+                      val h = mins / 60
+                      if (h == 1) "1 hour" else "$h hours"
+                  } else {
+                      if (mins == 1) "1 minute" else "$mins minutes"
+                  }
+                  return CmdResult("Okay. I will check on you in $whenText. If you do not answer, I will help you send your location.")
+              }
+
+              private fun prayerTime12(s: String): String {
+                  val m = Regex("(\\d{1,2}):(\\d{2})").find(s) ?: return s
+                  val h = m.groupValues[1].toInt()
+                  val mi = m.groupValues[2]
+                  val h12 = if (h % 12 == 0) 12 else h % 12
+                  return h12.toString() + ":" + mi + (if (h < 12) " AM" else " PM")
+              }
+
+              private fun formatPrayers(tm: JSONObject, which: String?): String {
+                  if (which != null) {
+                      val key = if (which == "zuhr") "Dhuhr" else which.replaceFirstChar { it.uppercase() }
+                      val v = tm.optString(key, "")
+                      if (v.isNotEmpty()) return key + " is at " + prayerTime12(v) + "."
+                  }
+                  val names = listOf("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")
+                  val cal = Calendar.getInstance()
+                  val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+                  var next: String? = null
+                  val sb = StringBuilder("Today's prayer times. ")
+                  for (n in names) {
+                      val v = tm.optString(n, "")
+                      val m = Regex("(\\d{1,2}):(\\d{2})").find(v)
+                      sb.append(n).append(" ").append(prayerTime12(v)).append(". ")
+                      if (next == null && m != null) {
+                          val mins = m.groupValues[1].toInt() * 60 + m.groupValues[2].toInt()
+                          if (mins > nowMin) next = n + " at " + prayerTime12(v)
+                      }
+                  }
+                  sb.append(if (next != null) "The next prayer is " + next + "." else "The next prayer is Fajr tomorrow.")
+                  return sb.toString()
+              }
+
+              private fun prayer(ctx: Context, t: String): CmdResult? {
+                  val names = listOf("fajr", "dhuhr", "zuhr", "asr", "maghrib", "isha")
+                  val which = names.firstOrNull { t.contains(it) }
+                  if (!(t.contains("prayer") || which != null)) return null
+                  if (!(t.contains("time") || t.contains("when") || t.contains("next") || t.contains("what"))) return null
+
+                  if (!hasLocationPermission(ctx)) {
+                      return CmdResult(
+                          "I need permission to use your location for prayer times.",
+                          null,
+                          arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                      )
+                  }
+                  val loc = bestLocation(ctx)
+                      ?: return CmdResult("I could not find your location yet. Open Google Maps once, then ask me again.")
+                  val lat = loc.latitude
+                  val lon = loc.longitude
+                  return CmdResult("Checking prayer times.", null, null) {
+                      try {
+                          val c = URL("https://api.aladhan.com/v1/timings?latitude=" + lat + "&longitude=" + lon + "&method=3").openConnection() as HttpURLConnection
+                          c.connectTimeout = 10000
+                          c.readTimeout = 15000
+                          val text = c.inputStream.bufferedReader().use { it.readText() }
+                          c.disconnect()
+                          val tm = JSONObject(text).getJSONObject("data").getJSONObject("timings")
+                          formatPrayers(tm, which)
+                      } catch (_: Exception) {
+                          "I could not get prayer times. Please check your internet."
+                      }
+                  }
               }
 
               private fun clapFinder(ctx: Context, t: String): CmdResult? {
@@ -2039,6 +2450,7 @@ jobs:
               private var photoRead = false
               private var replyFlow = false
               private var shotFlow = false
+              private var safetyFlow = false
               private var pendingScreenAct = ""
               private var pendingScreenQ = ""
               private var stage = 0   // 0 = normal, 1 = waiting for yes/no, 2 = waiting for the reply text
@@ -2125,6 +2537,7 @@ jobs:
 
                   greet = intent?.getBooleanExtra("greet", false) == true
                   shotFlow = intent?.getBooleanExtra("shot_flow", false) == true
+                  safetyFlow = intent?.getBooleanExtra("safety_flow", false) == true
                   replyFlow = intent?.getBooleanExtra("reply_flow", false) == true
 
                   val root = LinearLayout(this).apply {
@@ -2185,6 +2598,15 @@ jobs:
                       startListening()
                       return
                   }
+                  if (safetyFlow) {
+                      stage = 4
+                      orbView.mode = 3
+                      label.text = "Safety check"
+                      MorexVoiceEngine.speakThen(this, "Safety check. Are you okay? Say yes if you are fine.", "safety", TextToSpeech.QUEUE_FLUSH) {
+                          startListening()
+                      }
+                      return
+                  }
                   if (greet) {
                       orbView.mode = 3
                       label.text = "Hey, I'm listening."
@@ -2214,6 +2636,10 @@ jobs:
                       override fun onBufferReceived(buffer: ByteArray?) {}
                       override fun onEndOfSpeech() {}
                       override fun onError(error: Int) {
+                          if (stage == 4) {
+                              escalateSafety()
+                              return
+                          }
                           if (stage > 0) {
                               finishQuiet()
                               return
@@ -2236,6 +2662,10 @@ jobs:
                           }
                           if (stage == 3) {
                               handleShotYesNo(text)
+                              return
+                          }
+                          if (stage == 4) {
+                              handleSafety(text)
                               return
                           }
                           if (text.isBlank()) {
@@ -2315,7 +2745,7 @@ jobs:
 
                   val dc = DeviceCommands.handle(this, raw)
                   if (dc != null) {
-                      runResult(dc)
+                      runResult(dc, raw)
                       return true
                   }
 
@@ -2419,7 +2849,52 @@ jobs:
                   sayAndFinish(result)
               }
 
-              private fun runResult(r: CmdResult) {
+              private fun handleSafety(text: String) {
+                  val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
+                  label.text = text
+                  val fine = Regex("\b(yes|yeah|yep|i am fine|i'm fine|i am okay|i'm okay|fine|okay|ok|good|safe)\b").containsMatchIn(t)
+                  val bad = Regex("\b(no|help|not okay|not fine|danger|emergency|hurt)\b").containsMatchIn(t)
+                  stage = 0
+                  if (fine && !bad) {
+                      sayAndFinish("Glad you are okay. Stay safe.")
+                  } else {
+                      escalateSafety()
+                  }
+              }
+
+              private fun escalateSafety() {
+                  if (finished) return
+                  stage = 0
+                  val link = DeviceCommands.locationLink(this)
+                  var msg = "I may need help. Please check on me."
+                  if (link != null) msg += " My location: " + link
+                  val send = Intent(Intent.ACTION_SEND)
+                  send.type = "text/plain"
+                  send.putExtra(Intent.EXTRA_TEXT, msg)
+                  val chooser = Intent.createChooser(send, "Send safety message")
+                  chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  pendingLaunch = chooser
+                  orbView.mode = 3
+                  label.text = "Opening your safety message"
+                  MorexVoiceEngine.speak(this, "I did not hear that you are okay. I am opening a message with your location. Send it to someone you trust.", "open")
+              }
+
+              private fun runResult(r: CmdResult, raw: String) {
+                  val np = r.needPerms
+                  if (np != null) {
+                      askPermissions(raw, np, r.say)
+                      return
+                  }
+                  val task = r.task
+                  if (task != null) {
+                      orbView.mode = 2
+                      label.text = r.say
+                      Thread {
+                          val out = try { task() } catch (_: Exception) { "Sorry, that did not work." }
+                          runOnUiThread { sayAndFinish(out) }
+                      }.start()
+                      return
+                  }
                   orbView.mode = 3
                   label.text = r.say
                   val l = r.launch
@@ -3340,7 +3815,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.6 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v3.7 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -3474,7 +3949,7 @@ jobs:
           }
           EOF
 
-      - name: Write v3.6 screen watcher, screenshot and server API classes
+      - name: Write v3.7 screen watcher, screenshot and server API classes
         run: |
           set -e
           cat > app/src/main/java/com/olamoore/morex/MorexApi.kt <<'EOF'
@@ -3536,6 +4011,7 @@ jobs:
           cat > app/src/main/java/com/olamoore/morex/ScreenCaptureService.kt <<'EOF'
           package com.olamoore.morex
 
+          import android.Manifest
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
@@ -3544,6 +4020,7 @@ jobs:
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
           import android.graphics.Bitmap
           import android.graphics.PixelFormat
@@ -3554,12 +4031,16 @@ jobs:
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
           import android.os.Build
+          import android.os.Bundle
           import android.os.Environment
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
           import android.os.PowerManager
           import android.provider.MediaStore
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
           import android.speech.tts.TextToSpeech
           import android.util.Base64
           import android.util.DisplayMetrics
@@ -3637,6 +4118,28 @@ jobs:
               private var watchBusy = false
               private var lastPrint: IntArray? = null
 
+              // conversation (microphone stays on while watching)
+              private var recognizer: SpeechRecognizer? = null
+
+              @Volatile
+              private var listening = false
+              private var listenStartedAt = 0L
+              private var idleSince = 0L
+
+              @Volatile
+              private var convoOn = false
+
+              @Volatile
+              private var busy = false
+              private var failures = 0
+              private var lastInteraction = 0L
+              private val convo = ArrayList<String>()
+              private var orbRunnable: Runnable? = null
+
+              private val stopRegex = Regex("^(stop|end|quit|cancel)( the)?( watching| screen ?cast| listening| conversation)?( my screen)?( please)?$|^(that's all|that is all|goodbye|bye|bye bye|thank you morex|thanks morex|we are done|i am done)( for now)?$")
+              private val shotRegex = Regex("^(please )?((take|capture|grab|snap)( me)?( a| the)? (screenshot|screen shot|screen capture)|screenshot)( please| now)?$")
+              private val readRegex = Regex("^(please )?(read|read out|read aloud)( me)?( what('s| is) on)?( my| the| this)? screen( to me| aloud| out loud)?( please)?$")
+
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -3691,14 +4194,26 @@ jobs:
                       .setSilent(true)
                       .addAction(0, "Stop", stopPi)
                       .build()
+                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          ServiceCompat.startForeground(this, NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                          var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && micOk) {
+                              type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                          }
+                          ServiceCompat.startForeground(this, NOTIF_ID, n, type)
                       } else {
                           startForeground(NOTIF_ID, n)
                       }
                   } catch (_: Exception) {
-                      try { startForeground(NOTIF_ID, n) } catch (_: Exception) {}
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              ServiceCompat.startForeground(this, NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                          } else {
+                              startForeground(NOTIF_ID, n)
+                          }
+                      } catch (_: Exception) {
+                      }
                   }
               }
 
@@ -3734,6 +4249,7 @@ jobs:
                           r.surface, null, null
                       )
                       ready = true
+                      startOrbTick()
                       return true
                   } catch (_: Exception) {
                       return false
@@ -3742,6 +4258,7 @@ jobs:
 
               private fun teardown() {
                   stopWatching()
+                  stopOrbTick()
                   ready = false
                   pendingFrame = null
                   try { vd?.release() } catch (_: Exception) {}
@@ -3760,6 +4277,242 @@ jobs:
               override fun onDestroy() {
                   teardown()
                   super.onDestroy()
+              }
+
+              // ---------- orb state + conversation watchdog ----------
+
+              private fun startOrbTick() {
+                  if (orbRunnable != null) return
+                  val r = object : Runnable {
+                      override fun run() {
+                          val now = System.currentTimeMillis()
+                          val speaking = MorexVoiceEngine.isSpeaking()
+                          OrbBus.mode = when {
+                              busy -> 2
+                              speaking -> 3
+                              listening -> 1
+                              else -> 0
+                          }
+                          if (convoOn && watching) {
+                              if (speaking || busy || listening) idleSince = now
+                              if (listening && now - listenStartedAt > 20000L) {
+                                  cancelRecognizer()
+                              }
+                              if (!listening && !busy && !speaking && now - idleSince > 1200L) {
+                                  idleSince = now
+                                  listenLoop()
+                              }
+                          }
+                          handler.postDelayed(this, 250L)
+                      }
+                  }
+                  orbRunnable = r
+                  handler.post(r)
+              }
+
+              private fun stopOrbTick() {
+                  val r = orbRunnable
+                  if (r != null) handler.removeCallbacks(r)
+                  orbRunnable = null
+                  OrbBus.mode = 0
+              }
+
+              private fun hold(on: Boolean) {
+                  val i = Intent(this, HubKeepAliveService::class.java)
+                  i.setAction(if (on) HubKeepAliveService.ACTION_CONVO_ON else HubKeepAliveService.ACTION_CONVO_OFF)
+                  try {
+                      ContextCompat.startForegroundService(this, i)
+                  } catch (_: Exception) {
+                      try { startService(i) } catch (_: Exception) {}
+                  }
+              }
+
+              // ---------- microphone conversation ----------
+
+              private fun listenLoop() {
+                  if (!convoOn || !watching) return
+                  if (listening) return
+                  if (busy || MorexVoiceEngine.isSpeaking()) return
+                  startRecognizer()
+              }
+
+              private fun cancelRecognizer() {
+                  listening = false
+                  val r = recognizer
+                  recognizer = null
+                  try { r?.cancel() } catch (_: Exception) {}
+                  try { r?.destroy() } catch (_: Exception) {}
+              }
+
+              private fun startRecognizer() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      say("Speech recognition is not available on this phone, so I cannot listen.")
+                      endConvo()
+                      return
+                  }
+                  cancelRecognizer()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  recognizer = r
+                  listening = true
+                  listenStartedAt = System.currentTimeMillis()
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onError(error: Int) {
+                          if (recognizer !== r) return
+                          listening = false
+                          when (error) {
+                              SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                                  idleSince = System.currentTimeMillis() - 900L
+                              }
+                              SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                                  idleSince = System.currentTimeMillis() + 1500L
+                              }
+                              SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                                  say("I do not have microphone permission, so I stopped listening.")
+                                  endConvo()
+                              }
+                              else -> {
+                                  failures++
+                                  if (failures > 6) {
+                                      say("I could not use the microphone, so I stopped listening.")
+                                      endConvo()
+                                  } else {
+                                      idleSince = System.currentTimeMillis() + 1000L
+                                  }
+                              }
+                          }
+                      }
+                      override fun onResults(results: Bundle?) {
+                          if (recognizer !== r) return
+                          listening = false
+                          failures = 0
+                          val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          if (text.isNotBlank()) handleSpoken(text)
+                      }
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+                  })
+
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                  i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                  i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                  i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                  try {
+                      r.startListening(i)
+                  } catch (_: Exception) {
+                      listening = false
+                  }
+              }
+
+              private fun endConvo() {
+                  convoOn = false
+                  cancelRecognizer()
+                  hold(false)
+              }
+
+              private fun handleSpoken(text: String) {
+                  lastInteraction = System.currentTimeMillis()
+                  val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!').trim()
+
+                  if (stopRegex.containsMatchIn(t)) {
+                      stopWatching()
+                      say("Okay, I stopped watching. Call me whenever you need me.")
+                      return
+                  }
+                  if (shotRegex.containsMatchIn(t)) {
+                      saveScreenshot()
+                      return
+                  }
+                  if (readRegex.containsMatchIn(t)) {
+                      analyze(ACT_READ, text)
+                      return
+                  }
+
+                  val dc = DeviceCommands.handle(this, text)
+                  if (dc != null && dc.needPerms == null) {
+                      val task = dc.task
+                      if (task != null) {
+                          busy = true
+                          Thread {
+                              val out = try { task() } catch (_: Exception) { "Sorry, that did not work." }
+                              handler.post {
+                                  busy = false
+                                  say(out)
+                              }
+                          }.start()
+                          return
+                      }
+                      say(dc.say)
+                      val l = dc.launch
+                      if (l != null) {
+                          l.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          try { startActivity(l) } catch (_: Exception) {}
+                      }
+                      return
+                  }
+                  askAboutScreen(text)
+              }
+
+              private fun conversationPrompt(q: String): String {
+                  return "You are Morex, sitting right beside the user like a friendly teacher and helping them live while they use their phone. " +
+                      "The picture is their screen right now. Conversation so far: " + convo.joinToString(" ") + " " +
+                      "The user just said: \"" + q + "\". " +
+                      "Answer naturally, the way a person beside them would speak: warm, direct and clear. Look at the screen to understand what they are doing, " +
+                      "then answer fully and teach them step by step when they need it, including exactly what to tap. " +
+                      "Usually 40 to 150 words, no bullet points, no markdown, no symbols, because it is read aloud. " +
+                      "Never tell them to look elsewhere for more information. If they are only chatting, chat back briefly."
+              }
+
+              private fun askAboutScreen(question: String) {
+                  busy = true
+                  requestFrame { bmp ->
+                      if (bmp == null) {
+                          busy = false
+                          say("Sorry, I could not see the screen. Please say that again.")
+                          return@requestFrame
+                      }
+                      Thread {
+                          val b64 = encode(bmp)
+                          bmp.recycle()
+                          if (b64 == null) {
+                              handler.post {
+                                  busy = false
+                                  say("Sorry, I could not prepare the picture.")
+                              }
+                              return@Thread
+                          }
+                          val res = MorexApi.chat(conversationPrompt(question), b64)
+                          handler.post {
+                              busy = false
+                              deliverConversation(res, question)
+                          }
+                      }.start()
+                  }
+              }
+
+              private fun deliverConversation(res: MorexApi.Result, q: String) {
+                  val raw = res.answer
+                  if (raw == null) {
+                      say("Sorry, I could not reach Morex. Please say that again.")
+                      return
+                  }
+                  val text = clean(raw.replace("[SAVE]", "")).take(3300)
+                  if (text.isBlank()) {
+                      say("Sorry, I did not get that. Please say it again.")
+                      return
+                  }
+                  convo.add("User: " + q.take(200))
+                  convo.add("Morex: " + text.take(300))
+                  while (convo.size > 8) convo.removeAt(0)
+                  lastSummary = text.take(600)
+                  cancelRecognizer()
+                  MorexVoiceEngine.speak(this, text, "screen-ans-" + System.nanoTime())
               }
 
               // ---------- frames ----------
@@ -3882,10 +4635,12 @@ jobs:
               }
 
               private fun analyze(act: String, question: String) {
+                  busy = true
                   say(if (act == ACT_READ) "Reading your screen." else "Looking at your screen.")
                   handler.postDelayed({
                       requestFrame { bmp ->
                           if (bmp == null) {
+                              busy = false
                               say("Sorry, I could not capture the screen.")
                               return@requestFrame
                           }
@@ -3893,10 +4648,16 @@ jobs:
                               val b64 = encode(bmp)
                               bmp.recycle()
                               if (b64 == null) {
-                                  handler.post { say("Sorry, I could not prepare the picture.") }
+                                  handler.post {
+                                      busy = false
+                                      say("Sorry, I could not prepare the picture.")
+                                  }
                               } else {
                                   val res = MorexApi.chat(prompt(act, question), b64)
-                                  handler.post { deliver(res, act) }
+                                  handler.post {
+                                      busy = false
+                                      deliver(res, act)
+                                  }
                               }
                           }.start()
                       }
@@ -3919,6 +4680,7 @@ jobs:
                   if (act == ACT_ASK) {
                       lastSummary = text.take(600)
                   }
+                  cancelRecognizer()
                   if (act == ACT_ASK && suggest) {
                       MorexVoiceEngine.speakThen(this, text + " Do you want me to take a screenshot of this?", id, TextToSpeech.QUEUE_FLUSH) {
                           launchShotAsk()
@@ -3938,6 +4700,7 @@ jobs:
               // ---------- screenshot ----------
 
               private fun saveScreenshot() {
+                  cancelRecognizer()
                   say("Taking a screenshot.")
                   handler.postDelayed({
                       requestFrame { bmp ->
@@ -3994,22 +4757,47 @@ jobs:
                       return
                   }
                   watching = true
-                  watchEndAt = System.currentTimeMillis() + 10 * 60 * 1000L
+                  convo.clear()
                   lastPrint = null
-                  say("Okay, I am watching your screen. I will tell you what you are doing and help when you seem stuck. Say stop watching when you are done.")
+                  lastInteraction = System.currentTimeMillis()
+                  idleSince = System.currentTimeMillis()
+
+                  val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                  val wantConvo = getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("screen_convo", true)
+                  convoOn = micOk && wantConvo
+                  watchEndAt = System.currentTimeMillis() + (if (convoOn) 30 else 10) * 60 * 1000L
+
+                  if (convoOn) {
+                      hold(true)
+                      MorexVoiceEngine.speakThen(
+                          this,
+                          "Okay, I am with you now. I can see your screen and I am listening, so just talk to me like I am sitting beside you. Say stop watching when you are done.",
+                          "screen-" + System.nanoTime(),
+                          TextToSpeech.QUEUE_FLUSH
+                      ) {
+                          listenLoop()
+                      }
+                  } else {
+                      say("Okay, I am watching your screen. I will tell you what you are doing and help when you seem stuck. Say stop watching when you are done.")
+                  }
+
                   val r = object : Runnable {
                       override fun run() {
                           if (!watching) return
                           watchStep()
-                          handler.postDelayed(this, 15000L)
+                          handler.postDelayed(this, 20000L)
                       }
                   }
                   watchTick = r
-                  handler.postDelayed(r, 9000L)
+                  handler.postDelayed(r, 15000L)
               }
 
               private fun stopWatching() {
+                  val wasWatching = watching
                   watching = false
+                  convoOn = false
+                  cancelRecognizer()
+                  if (wasWatching) hold(false)
                   val r = watchTick
                   if (r != null) handler.removeCallbacks(r)
                   watchTick = null
@@ -4043,10 +4831,11 @@ jobs:
               private fun watchStep() {
                   if (System.currentTimeMillis() > watchEndAt) {
                       stopWatching()
-                      say("I stopped watching your screen after ten minutes to save battery.")
+                      say("I stopped watching your screen to save battery. Ask me again any time.")
                       return
                   }
-                  if (watchBusy || MorexVoiceEngine.isSpeaking()) return
+                  if (watchBusy || busy || MorexVoiceEngine.isSpeaking()) return
+                  if (convoOn && System.currentTimeMillis() - lastInteraction < 30000L) return
                   val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                   if (!pm.isInteractive) return
 
@@ -4086,6 +4875,7 @@ jobs:
                                   val t = clean(a.replace("[SAVE]", "")).take(1500)
                                   if (t.isNotBlank()) {
                                       lastSummary = t.take(600)
+                                      cancelRecognizer()
                                       MorexVoiceEngine.speak(this, t, "watch-" + System.nanoTime())
                                   }
                               }
@@ -4096,7 +4886,152 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v3.6
+          cat > app/src/main/java/com/olamoore/morex/SettingsActivity.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.appcompat.widget.SwitchCompat
+          import java.util.Locale
+
+          class SettingsActivity : AppCompatActivity() {
+
+              private lateinit var prefs: SharedPreferences
+              private lateinit var col: LinearLayout
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+
+                  val scroll = ScrollView(this)
+                  scroll.setBackgroundColor(0xFF050914.toInt())
+                  col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(dp(20), dp(28), dp(20), dp(40))
+                  scroll.addView(col)
+                  setContentView(scroll)
+
+                  label("MOOREX Settings", 24f, true, Color.WHITE)
+                  label("Everything saves automatically.", 14f, false, 0xFF9FB6CC.toInt())
+
+                  section("Voice")
+                  slider("Speaking speed", "speech_rate", 0.5f)
+                  slider("Voice pitch", "speech_pitch", 0.5f)
+                  button("Test the voice") {
+                      MorexVoiceEngine.speak(this, "Hello, this is how I sound.")
+                  }
+
+                  section("Features")
+                  toggle("Clap finder (3 claps)", "clap_enabled", true)
+                  toggle("Clap finder also works when the screen is on", "clap_screen_on", false)
+                  toggle("Say the time every hour", "hourly_time", true)
+                  toggle("Read incoming messages aloud", "read_messages", true)
+                  toggle("Talk back automatically while watching my screen", "screen_convo", true)
+
+                  section("Permissions")
+                  button("Notification access (read messages)") {
+                      open(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  }
+                  button("Display over other apps (floating orb)") {
+                      open(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
+                  }
+                  button("Change system settings (brightness)") {
+                      open(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + packageName)))
+                  }
+                  button("Do Not Disturb control") {
+                      open(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                  }
+                  button("All app permissions") {
+                      open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
+                  }
+              }
+
+              private fun label(t: String, size: Float, bold: Boolean, color: Int) {
+                  val tv = TextView(this)
+                  tv.text = t
+                  tv.textSize = size
+                  tv.setTextColor(color)
+                  if (bold) tv.setTypeface(tv.typeface, Typeface.BOLD)
+                  tv.setPadding(0, dp(6), 0, dp(6))
+                  col.addView(tv)
+              }
+
+              private fun section(t: String) {
+                  val tv = TextView(this)
+                  tv.text = t.uppercase(Locale.US)
+                  tv.textSize = 13f
+                  tv.setTextColor(0xFF2EE6A8.toInt())
+                  tv.setTypeface(tv.typeface, Typeface.BOLD)
+                  tv.setPadding(0, dp(26), 0, dp(6))
+                  col.addView(tv)
+              }
+
+              private fun toggle(text: String, key: String, def: Boolean) {
+                  val sw = SwitchCompat(this)
+                  sw.text = text
+                  sw.setTextColor(Color.WHITE)
+                  sw.textSize = 16f
+                  sw.isChecked = prefs.getBoolean(key, def)
+                  sw.setPadding(0, dp(10), 0, dp(10))
+                  sw.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean(key, checked).apply()
+                  }
+                  col.addView(sw)
+              }
+
+              private fun slider(text: String, key: String, min: Float) {
+                  val tv = TextView(this)
+                  tv.setTextColor(Color.WHITE)
+                  tv.textSize = 16f
+                  tv.setPadding(0, dp(10), 0, 0)
+                  val sb = SeekBar(this)
+                  sb.max = 150
+                  val cur = prefs.getFloat(key, 1.0f)
+                  sb.progress = ((cur - min) * 100f).toInt().coerceIn(0, 150)
+                  tv.text = text + ": " + String.format(Locale.US, "%.2f", cur)
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                          val v = min + progress / 100f
+                          tv.text = text + ": " + String.format(Locale.US, "%.2f", v)
+                          if (fromUser) prefs.edit().putFloat(key, v).apply()
+                      }
+
+                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                      override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                  })
+                  col.addView(tv)
+                  col.addView(sb)
+              }
+
+              private fun button(text: String, onClick: () -> Unit) {
+                  val b = Button(this)
+                  b.text = text
+                  b.isAllCaps = false
+                  b.setOnClickListener { onClick() }
+                  col.addView(b)
+              }
+
+              private fun open(i: Intent) {
+                  try { startActivity(i) } catch (_: Exception) {}
+              }
+          }
+          EOF
+
+      - name: Build MOOREX Hub APK v3.7
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -4115,17 +5050,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v3.6 Artifact
+      - name: Upload MOOREX Hub v3.7 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v3.6-APK
+          name: MOOREX-Hub-v3.7-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v3.6
+      - name: Publish Release v3.7
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.6.apk
-          gh release create "hub-v3-6-${{ github.run_number }}" MOOREX-Hub-v3.6.apk \
-            --title "MOOREX Hub APK v3.6 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v3.6: screen watcher (look at my screen, read my screen, watch my screen, teaches in full), voice screenshots with suggestions, clap finder rebuilt (more sensitive, rhythm check, on/off switch, test mode), calculator, to-do and shopping lists, focus timer, tap orb to stop speech. Plus all v3.4 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v3.7.apk
+          gh release create "hub-v3-7-${{ github.run_number }}" MOOREX-Hub-v3.7.apk \
+            --title "MOOREX Hub APK v3.7 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v3.7: screen watching now keeps the microphone on so you can talk to Morex like it is beside you, redesigned glass orb overlay, brightness, Do Not Disturb, sound profiles, share my location and where am I, safety check timer, prayer times, and a Settings app (voice speed and pitch, feature switches, permissions). Plus all v3.6 features."
