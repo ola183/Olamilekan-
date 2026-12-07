@@ -480,7 +480,6 @@ jobs:
                   }
               }
 
-              // Switches the voice to the language of the reply. If that language is not installed, the normal voice is used.
               private fun setLang(engine: TextToSpeech, tag: String?) {
                   val want = tag ?: "en-NG"
                   if (want == currentLang) return
@@ -496,7 +495,6 @@ jobs:
                   }
               }
 
-              // Maps the two-letter tag the server puts at the start of a reply to a voice language
               fun languageTag(code: String?): String? {
                   return when (code) {
                       "yo" -> "yo-NG"
@@ -535,7 +533,6 @@ jobs:
                   engine.speak(text, queueMode, null, utteranceId)
               }
 
-              // Speak, and run "then" on the main thread once the speech has finished.
               fun speakThen(ctx: Context, text: String, utteranceId: String, queueMode: Int, lang: String? = null, then: () -> Unit) {
                   synchronized(doneCallbacks) { doneCallbacks[utteranceId] = then }
                   speak(ctx, text, utteranceId, queueMode, lang = lang)
@@ -612,11 +609,9 @@ jobs:
               @Volatile
               var latest: IncomingMsgItem? = null
 
-              // While a message is being read and answered, newer messages are not read (so a reply never goes to the wrong person)
               @Volatile
               var busyUntil = 0L
 
-              // After a reply is sent, ignore the notification updates it causes
               @Volatile
               var suppressUntil = 0L
           }
@@ -637,7 +632,6 @@ jobs:
                   val item = sbn ?: return
                   if (item.packageName == packageName) return
 
-                  // Any notification can play a sound: keep the clap finder quiet for a few seconds
                   ClapFinderMonitor.pauseFor(6000L)
 
                   if (item.packageName !in supportedPackages) return
@@ -667,7 +661,6 @@ jobs:
                       else -> "SMS"
                   }
 
-                  // Emojis are removed so Morex never reads out names like "face with tears of joy"
                   val spokenSender = spokenText(sender)
                   var spokenBody = spokenText(body)
                   if (spokenBody.isEmpty() && body.isNotBlank()) spokenBody = "just emojis"
@@ -688,7 +681,6 @@ jobs:
 
               private val autoRepliedAt = HashMap<String, Long>()
 
-              // Driving mode: reply by itself (once per person every 30 minutes, never to groups) and read the message aloud
               private fun handleDriving(m: IncomingMsgItem, isGroup: Boolean) {
                   val sp = getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
                   val custom = (sp.getString("driving_message", "") ?: "").trim()
@@ -763,7 +755,6 @@ jobs:
                           "\\x{203C}\\x{2049}\\x{2122}\\x{2139}\\x{24C2}\\x{3030}\\x{303D}\\x{3297}\\x{3299}\\x{E0020}-\\x{E007F}]"
                   )
 
-                  // Text that is safe to read aloud: no emojis, no extra spaces
                   fun spokenText(s: String): String {
                       return emojiRegex.replace(s, " ").replace(Regex("\\s+"), " ").trim()
                   }
@@ -946,13 +937,11 @@ jobs:
                   @Volatile
                   private var testUntil = 0L
 
-                  // Other parts of the app call this when a loud sound is expected (notification tone, ringtone)
                   fun pauseFor(ms: Long) {
                       val until = System.currentTimeMillis() + ms
                       if (until > pausedUntil) pausedUntil = until
                   }
 
-                  // Test mode: the phone vibrates on every clap it hears, and the screen-on rule is ignored
                   fun startTest(ms: Long) {
                       testUntil = System.currentTimeMillis() + ms
                       pausedUntil = 0L
@@ -1573,7 +1562,6 @@ jobs:
           import kotlin.math.cos
           import kotlin.math.sin
 
-          // Shared live state for the floating orb: 0 = idle, 1 = listening, 2 = thinking, 3 = speaking
           object OrbBus {
               @Volatile
               var mode = 0
@@ -2734,7 +2722,7 @@ jobs:
               private var safetyFlow = false
               private var pendingScreenAct = ""
               private var pendingScreenQ = ""
-              private var stage = 0   // 0 = normal, 1 = waiting for yes/no, 2 = waiting for the reply text
+              private var stage = 0
 
               private val handler = Handler(Looper.getMainLooper())
 
@@ -3107,10 +3095,9 @@ jobs:
 
               private fun handleYesNo(text: String) {
                   val trimmed = text.trim()
-                  val t = trimmed.lowercase(Locale.US).trimEnd('.', '?', '!')
+                  val t = trimmed.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
                   label.text = text
 
-                  // "Yes, tell him I am coming": send only the reply words straight to the sender
                   val lead = Regex("^(yes|yeah|yep|yup|sure|okay|ok|go ahead|do it)\\b[ ,.:;!-]*(.+)$", RegexOption.IGNORE_CASE).find(trimmed)
                   if (lead != null) {
                       val rest = lead.groupValues[2].trim()
@@ -4255,7 +4242,6 @@ jobs:
 
               class Result(val answer: String?, val note: String)
 
-              // Blocking call: run it on a background thread.
               fun chat(
                   question: String,
                   image: String?,
@@ -5776,8 +5762,6 @@ jobs:
           import android.os.Build
           import android.view.accessibility.AccessibilityEvent
 
-          // Used for voice screen actions: lock screen, power menu, and scroll up/down.
-          // It does not read your screen and does not see what you type.
           class MorexAccessibilityService : AccessibilityService() {
 
               companion object {
@@ -6129,28 +6113,33 @@ jobs:
                           userSpeaking = false
                           if (recognizer !== r) return
                           listening = false
-                          orb.mode = 0
+                          if (!busy && !MorexVoiceEngine.isSpeaking()) orb.mode = 0
+                          lastInteraction = System.currentTimeMillis() - 400L
                       }
                       override fun onResults(results: Bundle?) {
                           userSpeaking = false
                           if (recognizer !== r) return
                           listening = false
-                          orb.mode = 0
-                          val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
-                          if (text.isNotBlank()) onHeard(text)
+                          val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                          if (text.isNotEmpty()) {
+                              onHeard(text)
+                          } else {
+                              if (!busy && !MorexVoiceEngine.isSpeaking()) orb.mode = 0
+                              lastInteraction = System.currentTimeMillis() - 400L
+                          }
                       }
                       override fun onPartialResults(partialResults: Bundle?) {}
                       override fun onEvent(eventType: Int, params: Bundle?) {}
                   })
-                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  val i = android.content.Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                   i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                   i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefs.getString("recog_lang", "en-US") ?: "en-US")
                   i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                  i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
                   try {
                       r.startListening(i)
                   } catch (_: Exception) {
                       listening = false
-                      userSpeaking = false
                       orb.mode = 0
                   }
               }
@@ -6165,11 +6154,11 @@ jobs:
               }
 
               private fun onHeard(text: String) {
-                  lastInteraction = System.currentTimeMillis()
-                  val clean = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!').trim()
-                  if (stopRegex.containsMatchIn(clean)) {
+                  val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
+                  if (stopRegex.containsMatchIn(t)) {
                       ending = true
-                      MorexVoiceEngine.speakThen(this, "Goodbye.", "cam-bye", TextToSpeech.QUEUE_FLUSH) {
+                      stopListening()
+                      MorexVoiceEngine.speakThen(this, "Okay, closing the camera. Goodbye.", "cam-bye", TextToSpeech.QUEUE_FLUSH) {
                           finish()
                       }
                       return
@@ -6178,18 +6167,28 @@ jobs:
                   converse(text, true)
               }
 
-              private fun prompt(q: String, spoken: Boolean): String {
-                  var p = "You are Morex, looking through the user's phone camera live. The picture is what the camera sees right now. " +
-                      "Answer naturally and warmly in one to three short sentences, with no markdown and no symbols, because it is read aloud. "
-                  if (lastSummary.isNotBlank() && !spoken) {
-                      p += "Earlier you said: " + lastSummary + " Only mention what is new. "
+              private fun encode(bmp: Bitmap): String? {
+                  try {
+                      var b = bmp
+                      val longest = maxOf(bmp.width, bmp.height)
+                      if (longest > 1280) {
+                          val sc = 1280f / longest.toFloat()
+                          b = Bitmap.createScaledBitmap(bmp, (bmp.width * sc).toInt(), (bmp.height * sc).toInt(), true)
+                      }
+                      val bos = ByteArrayOutputStream()
+                      b.compress(Bitmap.CompressFormat.JPEG, 75, bos)
+                      return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+                  } catch (_: Exception) {
+                      return null
                   }
-                  p += "User: \"" + q + "\""
-                  return p
               }
 
-              private fun converse(q: String, record: Boolean) {
-                  if (busy || ending) return
+              private fun clean(raw: String): String {
+                  return raw.replace(Regex("[*#`_>]+"), " ").replace(Regex("\\s+"), " ").trim()
+              }
+
+              private fun converse(spoken: String, logHistory: Boolean) {
+                  if (ending) return
                   stopListening()
                   busy = true
                   orb.mode = 2
@@ -6197,48 +6196,57 @@ jobs:
                       if (bmp == null) {
                           busy = false
                           orb.mode = 0
+                          lastInteraction = System.currentTimeMillis()
                           return@requestFrame
                       }
-                      lastPrint = fingerprint(bmp)
                       Thread {
+                          val p = fingerprint(bmp)
                           val b64 = encode(bmp)
                           bmp.recycle()
                           if (b64 == null) {
                               handler.post {
                                   busy = false
                                   orb.mode = 0
+                                  lastInteraction = System.currentTimeMillis()
                               }
                               return@Thread
                           }
-                          val snapshot = ArrayList<Pair<String, String>>(convo.takeLast(8))
-                          val res = MorexApi.chat(prompt(q, record), b64, snapshot)
+                          val prompt = "You are Morex, looking through the user's live phone camera and talking with them as they move or hold things up. " +
+                              "The picture is what the camera sees right now. The user said: \"" + spoken + "\". " +
+                              "Answer naturally, warmly and directly in plain spoken English. If they ask you to read something, read it clearly. " +
+                              "If they are chatting or asking about what they see, answer in one to three short sentences with no markdown and no symbols. " +
+                              (if (lastSummary.isNotBlank()) "Just now you said: " + lastSummary + ". " else "")
+                          val res = MorexApi.chat(prompt, b64, convo)
                           handler.post {
                               busy = false
                               if (ending) return@post
+                              lastPrint = p
                               val raw = res.answer
                               if (raw == null) {
                                   orb.mode = 0
+                                  lastInteraction = System.currentTimeMillis()
                                   return@post
                               }
-                              val ans = raw.replace(Regex("[*#`_>]+"), " ").replace(Regex("\\s+"), " ").trim().take(1500)
-                              if (ans.isBlank()) {
+                              val reply = clean(raw.replace("[SAVE]", "")).take(2200)
+                              if (reply.isBlank()) {
                                   orb.mode = 0
+                                  lastInteraction = System.currentTimeMillis()
                                   return@post
                               }
+                              lastSummary = reply.take(500)
                               lastDescribe = System.currentTimeMillis()
-                              lastSummary = ans.take(400)
-                              if (record) {
-                                  convo.add(Pair("user", q))
-                                  convo.add(Pair("assistant", ans))
+                              caption.text = reply
+                              if (logHistory) {
+                                  convo.add(Pair("user", spoken))
+                                  convo.add(Pair("assistant", reply.take(600)))
                                   while (convo.size > 10) convo.removeAt(0)
-                                  HistoryStore.add(this, "camera", q, ans)
+                                  HistoryStore.add(this, "camera", spoken, reply)
                               }
-                              caption.text = ans
                               orb.mode = 3
-                              MorexVoiceEngine.speakThen(this, ans, "cam-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
+                              MorexVoiceEngine.speakThen(this, reply, "cam-ans-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
                                   if (!ending) {
                                       orb.mode = 0
-                                      lastInteraction = System.currentTimeMillis()
+                                      lastInteraction = System.currentTimeMillis() - 600L
                                       startListening()
                                   }
                               }
@@ -6247,27 +6255,28 @@ jobs:
                   }
               }
 
-              private fun encode(bmp: Bitmap): String? {
-                  return try {
-                      var b = bmp
-                      val longest = maxOf(bmp.width, bmp.height)
-                      if (longest > 1280) {
-                          val sc = 1280f / longest.toFloat()
-                          b = Bitmap.createScaledBitmap(bmp, (bmp.width * sc).toInt(), (bmp.height * sc).toInt(), true)
-                      }
-                      val bos = ByteArrayOutputStream()
-                      b.compress(Bitmap.CompressFormat.JPEG, 72, bos)
-                      Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
-                  } catch (_: Exception) {
-                      null
-                  }
+              private fun pingHub(action: String) {
+                  val i = android.content.Intent(this, HubKeepAliveService::class.java).setAction(action)
+                  try { ContextCompat.startForegroundService(this, i) } catch (_: Exception) {}
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  pingHub(HubKeepAliveService.ACTION_ORB_HIDE)
+              }
+
+              override fun onPause() {
+                  pingHub(HubKeepAliveService.ACTION_ORB_SHOW)
+                  stopListening()
+                  super.onPause()
               }
 
               override fun onDestroy() {
                   ending = true
+                  stopListening()
                   val r = tickRunnable
                   if (r != null) handler.removeCallbacks(r)
-                  stopListening()
+                  MorexVoiceEngine.stop()
                   analysisExecutor.shutdown()
                   super.onDestroy()
               }
@@ -6277,61 +6286,17 @@ jobs:
           cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityFlags="flagRetrieveInteractiveWindows"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
               android:canPerformGestures="false"
               android:description="@string/a11y_description"
+              android:notificationTimeout="100"
               android:settingsActivity="com.olamoore.morex.SettingsActivity" />
           EOF
-          EOF
 
-      - name: Build and sign MOOREX Hub v3.9 APK
+      - name: Assemble debug APK and verify output
         run: |
           set -e
-          chmod +x gradlew 2>/dev/null || true
-          gradle assembleRelease --no-daemon
-
-          mkdir -p "$HOME/.android"
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair \
-              -keystore "$HOME/.android/debug.keystore" \
-              -storepass android \
-              -keypass android \
-              -alias androiddebugkey \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Morex Hub,OU=Mobile,O=OlaMoore,L=Lagos,ST=LA,C=NG"
-          fi
-
-          ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
-          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)"
-          ZIPALIGN="$BUILD_TOOLS/zipalign"
-          APKSIGNER="$BUILD_TOOLS/apksigner"
-
-          mkdir -p build/release-apk
-          "$ZIPALIGN" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk build/release-apk/aligned.apk
-          "$APKSIGNER" sign \
-            --ks "$HOME/.android/debug.keystore" \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --ks-key-alias androiddebugkey \
-            --out build/release-apk/MOOREX-Hub-v3.9.apk \
-            build/release-apk/aligned.apk
-          "$APKSIGNER" verify build/release-apk/MOOREX-Hub-v3.9.apk
-
-      - name: Upload APK artifact and publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          ls -lh build/release-apk/MOOREX-Hub-v3.9.apk
-          TAG="hub-v3-9-${{ github.run_number }}-${{ github.run_id }}"
-          gh release create "$TAG" build/release-apk/MOOREX-Hub-v3.9.apk \
-            --title "MOOREX Hub v3.9 (Build ${{ github.run_number }})" \
-            --notes "MOOREX Hub v3.9 release APK built from build-apk-tt.yml."
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: MOOREX-Hub-v3.9-APK
-          path: build/release-apk/MOOREX-Hub-v3.9.apk
+          gradle :app:assembleDebug --no-daemon
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
