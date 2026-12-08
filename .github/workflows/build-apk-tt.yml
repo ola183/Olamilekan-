@@ -4496,11 +4496,14 @@ jobs:
               class Result(val answer: String?, val note: String)
 
               // Blocking call: run it on a background thread.
-              fun chat(question: String, image: String?): Result {
+              fun chat(question: String, image: String?, history: List<Pair<String, String>> = emptyList()): Result {
                   var result: String? = null
                   var note = ""
                   try {
                       val messages = JSONArray()
+                      for (h in history) {
+                          messages.put(JSONObject().put("role", h.first).put("content", h.second))
+                      }
                       messages.put(JSONObject().put("role", "user").put("content", question))
                       val body = JSONObject().put("messages", messages).put("language", "English")
                       if (image != null) {
