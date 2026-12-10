@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v4.1
+name: Build MOOREX Hub APK v4.5
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 41
-                  versionName = "4.1"
+                  versionCode = 45
+                  versionName = "4.5"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -378,6 +378,9 @@ jobs:
                   val lang: String?
               )
 
+              // One voice style: which kind of voice to look for, plus its speed and pitch.
+              private class Style(val female: Boolean, val rate: Float, val pitch: Float)
+
               private var tts: TextToSpeech? = null
 
               @Volatile
@@ -388,15 +391,32 @@ jobs:
               private val doneCallbacks = HashMap<String, () -> Unit>()
               private val main = Handler(Looper.getMainLooper())
 
+              // The last thing Morex said out loud (used for "say that again" and "share that")
+              @Volatile
+              var lastSpoken = ""
+
               // "en" means the English voice is active, otherwise the language tag that is active.
               private var currentLang = ""
               private var appliedVoice: String? = null
-              private var candidates: List<Voice>? = null
+              private var maleList: List<Voice>? = null
+              private var femaleList: List<Voice>? = null
 
-              // Google voice codes that are known to be male. Android has no gender field, so this is a best guess.
+              // Google voice codes believed to be male or female. Android has no gender field, so this is a best guess.
               private val knownMaleCodes = setOf("iol", "iom", "tpd", "gbb", "gbd", "rjs")
+              private val knownFemaleCodes = setOf("sfg", "tpc", "tpf", "iob", "iog", "gba", "gbc", "fis")
               private val femaleWords = setOf("female", "woman", "girl", "lady")
               private val maleWords = setOf("male", "man", "boy", "guy")
+
+              private fun styleFor(name: String): Style {
+                  return when (name) {
+                      "woman" -> Style(true, 1.0f, 1.02f)
+                      "girl" -> Style(true, 1.08f, 1.35f)
+                      "old_man" -> Style(false, 0.78f, 0.68f)
+                      "boy" -> Style(false, 1.10f, 1.55f)
+                      "robot" -> Style(false, 0.95f, 0.50f)
+                      else -> Style(false, 0.92f, 0.85f)
+                  }
+              }
 
               private fun fireDone(id: String?) {
                   if (id == null) return
@@ -419,6 +439,11 @@ jobs:
                       fireDone(utteranceId)
                       @Suppress("DEPRECATION")
                       externalListener?.onError(utteranceId)
+                  }
+
+                  // Word by word progress (Android 8 and newer). The web page uses it to move the mouth.
+                  override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                      externalListener?.onRangeStart(utteranceId, start, end, frame)
                   }
               }
 
@@ -449,7 +474,8 @@ jobs:
                   engine.setOnUtteranceProgressListener(dispatcher)
                   currentLang = ""
                   appliedVoice = null
-                  candidates = null
+                  maleList = null
+                  femaleList = null
                   ready = true
                   val queued = ArrayList(pending)
                   pending.clear()
@@ -467,6 +493,11 @@ jobs:
                   return v.name.lowercase(Locale.US).split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
               }
 
+              private fun isFemaleVoice(v: Voice): Boolean {
+                  val tk = tokens(v)
+                  return tk.any { it in femaleWords } || tk.any { it in knownFemaleCodes }
+              }
+
               private fun isMaleVoice(v: Voice): Boolean {
                   val tk = tokens(v)
                   if (tk.any { it in femaleWords }) return false
@@ -482,19 +513,26 @@ jobs:
                   return score
               }
 
-              private fun maleCandidates(engine: TextToSpeech): List<Voice> {
+              private fun findVoices(engine: TextToSpeech, female: Boolean): List<Voice> {
                   val all = (try { engine.voices } catch (_: Exception) { null }) ?: return emptyList()
                   return all.filter { v ->
                       v.locale.language == "en" &&
                           !(v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) ?: false) &&
-                          isMaleVoice(v)
+                          (if (female) isFemaleVoice(v) else isMaleVoice(v))
                   }.sortedWith(compareByDescending<Voice> { voiceScore(it) }.thenBy { it.name })
               }
 
-              private fun pickVoice(engine: TextToSpeech, sp: SharedPreferences): Voice? {
-                  val list = candidates ?: maleCandidates(engine).also { candidates = it }
+              private fun listFor(engine: TextToSpeech, female: Boolean): List<Voice> {
+                  if (female) {
+                      return femaleList ?: findVoices(engine, true).also { femaleList = it }
+                  }
+                  return maleList ?: findVoices(engine, false).also { maleList = it }
+              }
+
+              private fun pickVoice(engine: TextToSpeech, sp: SharedPreferences, female: Boolean): Voice? {
+                  val list = listFor(engine, female)
                   if (list.isEmpty()) return null
-                  val saved = sp.getString("voice_name", null)
+                  val saved = sp.getString(if (female) "voice_name_f" else "voice_name", null)
                   if (saved != null) {
                       val match = list.firstOrNull { it.name == saved }
                       if (match != null) return match
@@ -514,8 +552,8 @@ jobs:
                   return true
               }
 
-              private fun setEnglish(engine: TextToSpeech, sp: SharedPreferences, calm: Boolean) {
-                  val voice = if (calm) pickVoice(engine, sp) else null
+              private fun setEnglish(engine: TextToSpeech, sp: SharedPreferences, calm: Boolean, female: Boolean) {
+                  val voice = if (calm) pickVoice(engine, sp, female) else null
                   if (voice != null) {
                       if (currentLang == "en" && appliedVoice == voice.name) return
                       val r = try { engine.setVoice(voice) } catch (_: Exception) { TextToSpeech.ERROR }
@@ -553,6 +591,7 @@ jobs:
                   externalListener = l
               }
 
+              // true = Morex voice styles, false = the normal phone voice
               @Synchronized
               fun setCalmMale(ctx: Context, on: Boolean) {
                   ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
@@ -561,7 +600,21 @@ jobs:
                   currentLang = ""
               }
 
-              // Moves to the next male-sounding English voice installed on the phone and remembers it.
+              // name is one of: man, woman, old_man, boy, girl, robot
+              @Synchronized
+              fun setStyle(ctx: Context, name: String) {
+                  ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+                      .edit()
+                      .putString("voice_style", name)
+                      .putBoolean("calm_male_voice", true)
+                      .remove("speech_rate_mult")
+                      .remove("speech_pitch_mult")
+                      .apply()
+                  appliedVoice = null
+                  currentLang = ""
+              }
+
+              // Moves to the next installed voice of the current style and remembers it.
               @Synchronized
               fun nextVoice(ctx: Context): String {
                   val engine = tts
@@ -569,18 +622,24 @@ jobs:
                       ensure(ctx)
                       return "My voice is still loading. Please try again in a moment."
                   }
-                  val list = candidates ?: maleCandidates(engine).also { candidates = it }
-                  if (list.isEmpty()) {
-                      return "I could not find a male voice on this phone. You can add more voices in the phone's text to speech settings."
-                  }
                   val sp = ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
-                  val cur = sp.getString("voice_name", null) ?: list[0].name
+                  val female = styleFor(sp.getString("voice_style", "man") ?: "man").female
+                  val list = listFor(engine, female)
+                  if (list.isEmpty()) {
+                      return if (female) {
+                          "I could not find a separate woman voice on this phone, so I use the phone's own voice with a higher pitch."
+                      } else {
+                          "I could not find a male voice on this phone. You can add more voices in the phone's text to speech settings."
+                      }
+                  }
+                  val key = if (female) "voice_name_f" else "voice_name"
+                  val cur = sp.getString(key, null) ?: list[0].name
                   val idx = list.indexOfFirst { it.name == cur }
                   val next = list[(idx + 1) % list.size]
-                  sp.edit().putString("voice_name", next.name).putBoolean("calm_male_voice", true).apply()
+                  sp.edit().putString(key, next.name).putBoolean("calm_male_voice", true).apply()
                   appliedVoice = null
                   currentLang = ""
-                  return if (list.size == 1) "This is the only male voice I found on this phone." else "Voice changed. This is how I sound now."
+                  return if (list.size == 1) "This is the only voice of this kind that I found on this phone." else "Voice changed. This is how I sound now."
               }
 
               @Synchronized
@@ -593,6 +652,7 @@ jobs:
                   pitch: Float? = null,
                   lang: String? = null
               ) {
+                  if (text.length >= 20) lastSpoken = text
                   if (!ready) {
                       pending.add(Pending(text, utteranceId, queueMode, rate, pitch, lang))
                       ensure(ctx)
@@ -601,18 +661,17 @@ jobs:
                   val engine = tts ?: return
                   val sp = ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
                   val calm = sp.getBoolean("calm_male_voice", true)
+                  val style = if (calm) styleFor(sp.getString("voice_style", "man") ?: "man") else Style(false, 1.0f, 1.0f)
 
-                  // Language first, then voice, so a language switch can never wipe the male voice.
+                  // Language first, then voice, so a language switch can never wipe the chosen voice.
                   if (lang != null && !lang.startsWith("en")) {
-                      if (!setForeignLang(engine, lang)) setEnglish(engine, sp, calm)
+                      if (!setForeignLang(engine, lang)) setEnglish(engine, sp, calm, style.female)
                   } else {
-                      setEnglish(engine, sp, calm)
+                      setEnglish(engine, sp, calm, style.female)
                   }
 
-                  val defRate = if (calm) 0.92f else 1.0f
-                  val defPitch = if (calm) 0.85f else 1.0f
-                  val useRate = (rate ?: sp.getFloat("speech_rate", defRate)).coerceIn(0.5f, 2.0f)
-                  val usePitch = (pitch ?: sp.getFloat("speech_pitch", defPitch)).coerceIn(0.5f, 2.0f)
+                  val useRate = (style.rate * sp.getFloat("speech_rate_mult", 1.0f) * (rate ?: 1.0f)).coerceIn(0.4f, 2.0f)
+                  val usePitch = (style.pitch * sp.getFloat("speech_pitch_mult", 1.0f) * (pitch ?: 1.0f)).coerceIn(0.4f, 2.0f)
                   engine.setSpeechRate(useRate)
                   engine.setPitch(usePitch)
                   engine.speak(text, queueMode, null, utteranceId)
@@ -711,7 +770,10 @@ jobs:
                   "com.whatsapp",
                   "com.whatsapp.w4b",
                   "com.google.android.apps.messaging",
-                  "com.android.mms"
+                  "com.android.mms",
+                  "org.telegram.messenger",
+                  "org.telegram.messenger.web",
+                  "com.facebook.orca"
               )
 
               private var lastKey = ""
@@ -748,6 +810,8 @@ jobs:
 
                   val appLabel = when (item.packageName) {
                       "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
+                      "org.telegram.messenger", "org.telegram.messenger.web" -> "Telegram"
+                      "com.facebook.orca" -> "Messenger"
                       else -> "SMS"
                   }
 
@@ -765,7 +829,7 @@ jobs:
                   IncomingMessageStore.latest = msgItem
                   if (getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("driving_mode", false)) {
                       handleDriving(msgItem, isGroup)
-                  } else {
+                  } else if (!(getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("msg_quiet", false) && MorexExtras.inQuiet(this))) {
                       announce(msgItem)
                   }
               }
@@ -1183,7 +1247,7 @@ jobs:
                                               clapCount = 0
                                               ignoreUntil = now + ignoreAfterTriggerMs
                                               if (testing) vibrate(400L)
-                                              MorexVoiceEngine.speak(ctx, "Hey, I'm here.", "clap-1")
+                                              MorexExtras.clapSpeak(ctx)
                                           }
                                       }
                                   }
@@ -1282,6 +1346,7 @@ jobs:
                   const val ACTION_CONVO_ON = "com.olamoore.morex.ACTION_CONVO_ON"
                   const val ACTION_CONVO_OFF = "com.olamoore.morex.ACTION_CONVO_OFF"
                   const val ACTION_DRIVING_TOGGLE = "com.olamoore.morex.ACTION_DRIVING_TOGGLE"
+                  const val ACTION_REMINDER = "com.olamoore.morex.ACTION_REMINDER"
 
                   const val QUIET_START_HOUR = 23
                   const val QUIET_END_HOUR = 6
@@ -1305,6 +1370,12 @@ jobs:
                       if (now - lastChargeSpoken < 60000L) return
                       lastChargeSpoken = now
                       MorexVoiceEngine.speak(context, CHARGE_MESSAGE, queueMode = TextToSpeech.QUEUE_ADD)
+                  }
+              }
+
+              private val batteryReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent?) {
+                      if (intent != null) MorexExtras.onBattery(context, intent)
                   }
               }
 
@@ -1350,7 +1421,7 @@ jobs:
                       PendingIntent.getService(this, 79, drivingIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v4.1 Ready")
+                      .setContentTitle("MOOREX AI Hub v4.5 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -1473,6 +1544,13 @@ jobs:
                       IntentFilter(Intent.ACTION_POWER_CONNECTED),
                       ContextCompat.RECEIVER_EXPORTED
                   )
+                  ContextCompat.registerReceiver(
+                      this,
+                      batteryReceiver,
+                      IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                      ContextCompat.RECEIVER_EXPORTED
+                  )
+                  MorexExtras.rescheduleReminders(this)
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1490,6 +1568,9 @@ jobs:
                   if (action == ACTION_CONVO_OFF) convoHold = false
                   if (action == ACTION_HOURLY) {
                       speakTime()
+                  }
+                  if (action == ACTION_REMINDER) {
+                      MorexExtras.fireReminder(this, intent)
                   }
                   if (action == ACTION_ORB_HIDE) {
                       appVisible = true
@@ -1520,6 +1601,7 @@ jobs:
                   callerAnnouncer.stop()
                   clapFinder.stop()
                   try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
+                  try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
                   super.onDestroy()
               }
 
@@ -1866,6 +1948,7 @@ jobs:
 
                   return help(t)
                       ?: voiceChange(ctx, t)
+                      ?: MorexExtras.handle(ctx, raw, t)
                       ?: clapFinder(ctx, t)
                       ?: kbFact(raw)
                       ?: calculator(t)
@@ -1897,24 +1980,34 @@ jobs:
 
               private fun voiceChange(ctx: Context, t: String): CmdResult? {
                   if (!t.contains("voice")) return null
-                  if (t.split(" ").size > 8) return null
+                  if (t.split(" ").size > 9) return null
                   if (t.contains("message") || t.contains("note") || t.contains("call") || t.contains("search") || t.contains("mail")) return null
-                  if (t.contains("female") || t.contains("default") || t.contains("normal") || t.contains("phone voice")) {
+                  if (t.contains("default") || t.contains("normal") || t.contains("phone voice")) {
                       MorexVoiceEngine.setCalmMale(ctx, false)
                       return CmdResult("Okay. I am using the normal phone voice now.")
                   }
+                  val style: String? = when {
+                      t.contains("old man") || t.contains("grandpa") || t.contains("elder") -> "old_man"
+                      t.contains("boy") -> "boy"
+                      t.contains("girl") -> "girl"
+                      t.contains("robot") -> "robot"
+                      t.contains("woman") || t.contains("female") || t.contains("lady") -> "woman"
+                      t.contains("man") || t.contains("male") || t.contains("calm") || t.contains("deep") -> "man"
+                      else -> null
+                  }
+                  if (style != null) {
+                      MorexVoiceEngine.setStyle(ctx, style)
+                      val shown = if (style == "old_man") "old man" else if (style == "boy") "small boy" else style
+                      return CmdResult("Okay, I am using the $shown voice. This is how I sound now.")
+                  }
                   if (t.contains("change") || t.contains("switch") || t.contains("next") || t.contains("another") || t.contains("different")) {
                       return CmdResult("Changing my voice.", task = { MorexVoiceEngine.nextVoice(ctx) })
-                  }
-                  if (t.contains("male") || t.contains("calm") || t.contains("deep")) {
-                      MorexVoiceEngine.setCalmMale(ctx, true)
-                      return CmdResult("Calm male voice is on. This is how I sound now.")
                   }
                   return null
               }
 
               @SuppressLint("MissingPermission")
-              private fun bestLocation(ctx: Context): Location? {
+              internal fun bestLocation(ctx: Context): Location? {
                   val fine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                   val coarse = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
                   if (!fine && !coarse) return null
@@ -1932,7 +2025,7 @@ jobs:
                   return "https://maps.google.com/?q=" + l.latitude + "," + l.longitude
               }
 
-              private fun hasLocationPermission(ctx: Context): Boolean {
+              internal fun hasLocationPermission(ctx: Context): Boolean {
                   return ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
                       ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
               }
@@ -1943,7 +2036,7 @@ jobs:
 
               // Asks the phone for a brand new GPS fix (up to 15 seconds), then a network fix, then falls back to the last known one.
               @SuppressLint("MissingPermission")
-              private fun freshLocation(ctx: Context): Location? {
+              internal fun freshLocation(ctx: Context): Location? {
                   if (!hasLocationPermission(ctx)) return null
                   val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
                   val fine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
@@ -2526,7 +2619,7 @@ jobs:
                   return CmdResult(
                       "I can call and message your contacts, read and reply to WhatsApp or SMS notifications, announce who is calling, " +
                           "respond when you clap, open apps, set alarms and timers, give directions, take notes, answer offline info about you, " +
-                          "turn the flashlight on and off, change the volume, tell you your exact location, give directions from where you are, scroll the screen up or down, tell you the time and battery, describe what the camera sees, look at your screen and teach you, take screenshots, do sums, and keep to-do and shopping lists."
+                          "turn the flashlight on and off, change the volume, tell you your exact location, give directions from where you are, scroll the screen up or down, give you the weather, convert units and money, set reminders, read your missed calls, change my voice between man, woman, old man, small boy, girl and robot, tell you the time and battery, describe what the camera sees, look at your screen and teach you, take screenshots, do sums, and keep to-do and shopping lists."
                   )
               }
 
@@ -3041,7 +3134,7 @@ jobs:
                   if (safetyFlow) {
                       stage = 4
                       orbView.mode = 3
-                      label.text = "Safety check"
+                      Typewriter.type(label, "Safety check")
                       MorexVoiceEngine.speakThen(this, "Safety check. Are you okay? Say yes if you are fine.", "safety", TextToSpeech.QUEUE_FLUSH) {
                           startListening()
                       }
@@ -3049,7 +3142,7 @@ jobs:
                   }
                   if (greet) {
                       orbView.mode = 3
-                      label.text = "Hey, I'm listening."
+                      Typewriter.type(label, "Hey, I'm listening.")
                       MorexVoiceEngine.speak(this, "Hey, I'm listening.", "greet")
                   } else {
                       startListening()
@@ -3059,7 +3152,8 @@ jobs:
               private fun startListening() {
                   if (finished) return
                   orbView.mode = 1
-                  label.text = "Listening..."
+                  MorexExtras.buzz(this)
+                  Typewriter.type(label, "Listening...")
 
                   if (!SpeechRecognizer.isRecognitionAvailable(this)) {
                       sayAndFinish("Speech recognition is not available on this phone.")
@@ -3119,7 +3213,13 @@ jobs:
                               ask(text)
                           }
                       }
-                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onPartialResults(partialResults: Bundle?) {
+                          val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (!p.isNullOrBlank() && !finished) {
+                              Typewriter.cancel(label)
+                              label.setText(p)
+                          }
+                      }
                       override fun onEvent(eventType: Int, params: Bundle?) {}
                   })
 
@@ -3127,13 +3227,15 @@ jobs:
                       putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                       putExtra(RecognizerIntent.EXTRA_LANGUAGE, getSharedPreferences("morex_settings", MODE_PRIVATE).getString("recog_lang", "en-US") ?: "en-US")
                       putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                      putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                   }
                   r.startListening(i)
               }
 
               private fun handleLocalCommand(raw: String): Boolean {
                   val t = raw.lowercase(Locale.US).trim().trimEnd('.', '?', '!').trim()
-                  label.text = raw
+                  Typewriter.cancel(label)
+                  label.setText(raw)
 
                   if (Regex("^(forget (this|our|the) (conversation|chat)|clear (the )?(history|conversation|chat)|start over|new chat|reset( the)? conversation)$").containsMatchIn(t)) {
                       history.clear()
@@ -3147,7 +3249,7 @@ jobs:
                   ) {
                       val full = cleanForSpeech(lastFullAnswer)
                       orbView.mode = 3
-                      label.text = full
+                      Typewriter.type(label, full)
                       MorexVoiceEngine.speak(this, full.take(900), "end")
                       return true
                   }
@@ -3201,7 +3303,7 @@ jobs:
                       if (found != null) {
                           pendingLaunch = found.second
                           orbView.mode = 3
-                          label.text = "Opening " + found.first
+                          Typewriter.type(label, "Opening " + found.first)
                           MorexVoiceEngine.speak(this, "Opening " + found.first + ".", "open")
                           return true
                       }
@@ -3224,7 +3326,7 @@ jobs:
                   pendingScreenQ = q
                   orbView.mode = 3
                   val say = "I need permission to see your screen. When the box appears, tap Start now."
-                  label.text = say
+                  Typewriter.type(label, say)
                   MorexVoiceEngine.speakThen(this, say, "screenperm", TextToSpeech.QUEUE_FLUSH) {
                       launchProjection()
                   }
@@ -3253,7 +3355,7 @@ jobs:
 
               private fun handleShotYesNo(text: String) {
                   val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
-                  label.text = text
+                  Typewriter.type(label, text)
                   val yes = Regex("\\b(yes|yeah|yep|yup|sure|okay|ok|please|do it|go ahead)\\b").containsMatchIn(t)
                   val no = Regex("\\b(no|nope|nah|don't|do not|cancel|skip|later)\\b").containsMatchIn(t)
                   stage = 0
@@ -3270,7 +3372,7 @@ jobs:
               private fun handleYesNo(text: String) {
                   val trimmed = text.trim()
                   val t = trimmed.lowercase(Locale.US).trimEnd('.', '?', '!')
-                  label.text = text
+                  Typewriter.type(label, text)
 
                   // "Yes, tell him I am coming": the words after yes are the reply itself, so send only those
                   val lead = Regex("^(yes|yeah|yep|yup|sure|okay|ok|go ahead|do it)\\b[ ,.:;!-]*(.+)$", RegexOption.IGNORE_CASE).find(trimmed)
@@ -3288,7 +3390,7 @@ jobs:
                       stage = 2
                       replyRetried = false
                       orbView.mode = 3
-                      label.text = "Say your reply."
+                      Typewriter.type(label, "Say your reply.")
                       MorexVoiceEngine.speakThen(this, "Okay, say your reply.", "replyprompt", TextToSpeech.QUEUE_FLUSH) {
                           startListening()
                       }
@@ -3313,7 +3415,7 @@ jobs:
                                   replyRetried = true
                                   stage = 2
                                   orbView.mode = 3
-                                  label.text = "Say your reply."
+                                  Typewriter.type(label, "Say your reply.")
                                   MorexVoiceEngine.speakThen(this, "I only heard yes. Say your reply.", "replyagain", TextToSpeech.QUEUE_FLUSH) {
                                       startListening()
                                   }
@@ -3329,14 +3431,14 @@ jobs:
                       sayAndFinish("I did not hear a reply, so I cancelled it.")
                       return
                   }
-                  label.text = clean
+                  Typewriter.type(label, clean)
                   val result = MorexNotificationListener.sendVoiceReply(this, clean)
                   sayAndFinish(result)
               }
 
               private fun handleSafety(text: String) {
                   val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
-                  label.text = text
+                  Typewriter.type(label, text)
                   val fine = Regex("\b(yes|yeah|yep|i am fine|i'm fine|i am okay|i'm okay|fine|okay|ok|good|safe)\b").containsMatchIn(t)
                   val bad = Regex("\b(no|help|not okay|not fine|danger|emergency|hurt)\b").containsMatchIn(t)
                   stage = 0
@@ -3360,7 +3462,7 @@ jobs:
                   chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                   pendingLaunch = chooser
                   orbView.mode = 3
-                  label.text = "Opening your safety message"
+                  Typewriter.type(label, "Opening your safety message")
                   MorexVoiceEngine.speak(this, "I did not hear that you are okay. I am opening a message with your location. Send it to someone you trust.", "open")
               }
 
@@ -3373,7 +3475,7 @@ jobs:
                   val task = r.task
                   if (task != null) {
                       orbView.mode = 2
-                      label.text = r.say
+                      Typewriter.type(label, r.say)
                       Thread {
                           val out = try { task() } catch (_: Exception) { "Sorry, that did not work." }
                           runOnUiThread { sayAndFinish(out) }
@@ -3383,7 +3485,7 @@ jobs:
                   val after = r.after
                   if (after != null) {
                       orbView.mode = 3
-                      label.text = r.say
+                      Typewriter.type(label, r.say)
                       MorexVoiceEngine.speakThen(this, r.say, "after-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
                           try { after() } catch (_: Exception) {}
                           finishQuiet()
@@ -3391,7 +3493,7 @@ jobs:
                       return
                   }
                   orbView.mode = 3
-                  label.text = r.say
+                  Typewriter.type(label, r.say)
                   val l = r.launch
                   if (l != null) {
                       l.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -3406,12 +3508,12 @@ jobs:
                   lastRaw = raw
                   orbView.mode = 3
                   if (permAsked) {
-                      label.text = "I need that permission first."
+                      Typewriter.type(label, "I need that permission first.")
                       sayAndFinish("I need that permission first. Please allow it in settings under Apps, MOOREX AI, Permissions.")
                       return true
                   }
                   pendingPerms = perms
-                  label.text = say
+                  Typewriter.type(label, say)
                   MorexVoiceEngine.speak(this, say, "perm")
                   return true
               }
@@ -3435,7 +3537,7 @@ jobs:
                   photoRead = read
                   photoQuestion = raw
                   orbView.mode = 3
-                  label.text = "Take a photo and I will tell you what I see."
+                  Typewriter.type(label, "Take a photo and I will tell you what I see.")
                   MorexVoiceEngine.speak(this, "Take a photo and I will tell you what I see.", "photo")
                   return true
               }
@@ -3461,7 +3563,7 @@ jobs:
                       return
                   }
                   orbView.mode = 2
-                  label.text = "Looking..."
+                  Typewriter.type(label, "Looking...")
                   val read = photoRead
                   Thread {
                       val b64 = encodePhoto(file)
@@ -3587,7 +3689,7 @@ jobs:
                   pendingLaunch = i
 
                   orbView.mode = 3
-                  label.text = (if (canCall) "Calling " else "Dialing ") + name
+                  Typewriter.type(label, (if (canCall) "Calling " else "Dialing ") + name)
                   MorexVoiceEngine.speak(this, (if (canCall) "Calling " else "Opening the dialer for ") + name + ".", "open")
                   return true
               }
@@ -3640,10 +3742,10 @@ jobs:
 
                   orbView.mode = 3
                   if (body.isBlank()) {
-                      label.text = "Message to " + name
+                      Typewriter.type(label, "Message to " + name)
                       MorexVoiceEngine.speak(this, "Opening a message to " + name + ".", "open")
                   } else {
-                      label.text = "Message to " + name + ":\n" + body
+                      Typewriter.type(label, "Message to " + name + ":\n" + body)
                       MorexVoiceEngine.speak(this, "Message ready for " + name + ". Tap send to send it.", "open")
                   }
                   return true
@@ -3782,11 +3884,11 @@ jobs:
 
               private fun ask(question: String, image: String? = null, full: Boolean = false) {
                   orbView.mode = 2
-                  label.text = if (image != null) "Looking at the picture..." else question + "\n\nThinking..."
+                  Typewriter.type(label, if (image != null) "Looking at the picture..." else question + "\n\nThinking...")
 
                   handler.postDelayed({
                       if (!finished && orbView.mode == 2) {
-                          label.text = "Waking Morex up, please wait..."
+                          Typewriter.type(label, "Waking Morex up, please wait...")
                       }
                   }, 7000L)
 
@@ -3884,7 +3986,7 @@ jobs:
                   if (rawAnswer == null) {
                       orbView.mode = 3
                       val msg = if (note.isNotBlank()) "Server unavailable ($note)." else "Server unavailable."
-                      label.text = msg
+                      Typewriter.type(label, msg)
                       MorexVoiceEngine.speak(this, "Sorry, I could not reach Morex.", "fail")
                       return
                   }
@@ -3913,7 +4015,7 @@ jobs:
                   val body = if (short && !full) summarize(answer) else cleanForSpeech(answer).take(3300)
 
                   orbView.mode = 3
-                  label.text = body
+                  Typewriter.type(label, body, asked.trim() + "\n\n")
                   MorexVoiceEngine.speak(this, if (vision) body else body + hint, "answer", lang = MorexVoiceEngine.languageTag(langCode))
               }
 
@@ -3934,7 +4036,7 @@ jobs:
               private fun sayAndFinish(text: String) {
                   if (finished) return
                   orbView.mode = 3
-                  label.text = text
+                  Typewriter.type(label, text)
                   MorexVoiceEngine.speak(this, text, "end")
               }
 
@@ -3997,6 +4099,7 @@ jobs:
               this.pitch = 1;
               this.volume = 1;
               this.voice = null;
+              this.onboundary = null;
               this.onstart = null;
               this.onend = null;
               this.onerror = null;
@@ -4053,23 +4156,57 @@ jobs:
               try { N().cancelListening(); } catch (e) {}
             };
 
+            var pulseTimer = null;
+            var gotBoundary = 0;
+            var pulseIdx = 0;
+            function fireBoundary(u, idx) {
+              try { if (u.onboundary) u.onboundary({ name: "word", charIndex: idx, elapsedTime: 0 }); } catch (e) {}
+              try { document.dispatchEvent(new CustomEvent("morex-speech-boundary", { detail: { charIndex: idx } })); } catch (e) {}
+            }
+            function currentUtterance() {
+              for (var k in utterances) { return utterances[k]; }
+              return null;
+            }
+            function speakingOn() {
+              try { document.documentElement.classList.add("morex-speaking"); } catch (e) {}
+              try { document.dispatchEvent(new CustomEvent("morex-speaking", { detail: { speaking: true } })); } catch (e) {}
+              if (pulseTimer) clearInterval(pulseTimer);
+              gotBoundary = 0;
+              pulseIdx = 0;
+              pulseTimer = setInterval(function () {
+                if (Date.now() - gotBoundary < 400) return;
+                var u = currentUtterance();
+                if (u) { pulseIdx += 5; fireBoundary(u, pulseIdx); }
+              }, 180);
+            }
+            function speakingOff() {
+              if (pulseTimer) { clearInterval(pulseTimer); pulseTimer = null; }
+              try { document.documentElement.classList.remove("morex-speaking"); } catch (e) {}
+              try { document.dispatchEvent(new CustomEvent("morex-speaking", { detail: { speaking: false } })); } catch (e) {}
+            }
+
             window.__morexNative = {
               ttsStart: function (id) {
                 var u = utterances[id];
-                if (u) { synth.speaking = true; if (u.onstart) u.onstart({}); }
+                if (u) { synth.speaking = true; speakingOn(); if (u.onstart) u.onstart({}); }
               },
               ttsDone: function (id) {
                 var u = utterances[id];
-                if (u) { delete utterances[id]; synth.speaking = false; if (u.onend) u.onend({}); }
+                if (u) { delete utterances[id]; synth.speaking = false; speakingOff(); if (u.onend) u.onend({}); }
               },
               ttsError: function (id) {
                 var u = utterances[id];
-                if (u) { delete utterances[id]; synth.speaking = false; if (u.onerror) u.onerror({ error: "synthesis-failed" }); }
+                if (u) { delete utterances[id]; synth.speaking = false; speakingOff(); if (u.onerror) u.onerror({ error: "synthesis-failed" }); }
+              },
+              ttsBoundary: function (id, idx) {
+                var u = utterances[id];
+                if (u) { gotBoundary = Date.now(); fireBoundary(u, idx); }
               },
               recStart: function () { if (activeRec && activeRec.onstart) activeRec.onstart({}); },
               recResult: function (text, isFinal) {
                 var rec = activeRec;
                 if (!rec || !rec.onresult) return;
+                if (!isFinal && !rec.interimResults) return;
                 var result = [{ transcript: String(text), confidence: 0.9 }];
                 result.isFinal = !!isFinal;
                 rec.onresult({ resultIndex: 0, results: [result] });
@@ -4106,6 +4243,7 @@ jobs:
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
           import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
           import android.webkit.JavascriptInterface
           import android.webkit.WebView
           import androidx.core.content.ContextCompat
@@ -4128,6 +4266,30 @@ jobs:
               }
 
               private fun quote(text: String): String = JSONObject.quote(text)
+
+              // Tells the web page when speech starts, moves word by word, and ends (so the face can move its mouth)
+              private val ttsListener = object : UtteranceProgressListener() {
+                  override fun onStart(utteranceId: String?) {
+                      if (utteranceId != null) js("ttsStart(" + quote(utteranceId) + ")")
+                  }
+
+                  override fun onDone(utteranceId: String?) {
+                      if (utteranceId != null) js("ttsDone(" + quote(utteranceId) + ")")
+                  }
+
+                  @Deprecated("Deprecated in Java")
+                  override fun onError(utteranceId: String?) {
+                      if (utteranceId != null) js("ttsError(" + quote(utteranceId) + ")")
+                  }
+
+                  override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                      if (utteranceId != null) js("ttsBoundary(" + quote(utteranceId) + "," + start + ")")
+                  }
+              }
+
+              fun attachSpeechEvents() {
+                  MorexVoiceEngine.setListener(ttsListener)
+              }
 
               private val recognitionListener = object : RecognitionListener {
                   override fun onReadyForSpeech(params: Bundle?) { listening = true; js("recStart()") }
@@ -4153,7 +4315,10 @@ jobs:
                           js("recEnd()")
                       }
                   }
-                  override fun onPartialResults(partialResults: Bundle?) {}
+                  override fun onPartialResults(partialResults: Bundle?) {
+                      val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                      if (p.isNotBlank() && directCallback == null) js("recResult(" + quote(p) + ",false)")
+                  }
                   override fun onEvent(eventType: Int, params: Bundle?) {}
               }
 
@@ -4200,7 +4365,10 @@ jobs:
                           }
                           val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                           intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (lang.isBlank()) "en-US" else lang)
+                          val savedLang = activity.getSharedPreferences("morex_settings", android.content.Context.MODE_PRIVATE).getString("recog_lang", "en-US") ?: "en-US"
+                          val useLang = if (savedLang != "en-US") savedLang else (if (lang.isBlank()) "en-US" else lang)
+                          intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, useLang)
+                          intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                           intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.packageName)
                           listening = true
                           recognizer?.startListening(intent)
@@ -4317,6 +4485,7 @@ jobs:
 
                   val hubBridge = HubBridge(this, web)
                   bridge = hubBridge
+                  hubBridge.attachSpeechEvents()
                   web.addJavascriptInterface(hubBridge, "MorexNative")
 
                   shimText = try {
@@ -4344,7 +4513,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v4.1 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v4.5 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -4416,6 +4585,7 @@ jobs:
                       }
                   }
                   if (micOk) promptNotificationAccess()
+                  bridge?.attachSpeechEvents()
                   pingHub(HubKeepAliveService.ACTION_ORB_HIDE)
               }
 
@@ -4446,7 +4616,7 @@ jobs:
                       return
                   }
                   web.postDelayed({
-                      bridge?.listenOnce("en-US") { text ->
+                      bridge?.listenOnce(getSharedPreferences("morex_settings", MODE_PRIVATE).getString("recog_lang", "en-US") ?: "en-US") { text ->
                           runOnUiThread {
                               web.loadUrl(homeUrl + "?voice_query=" + Uri.encode(text))
                           }
@@ -5480,16 +5650,21 @@ jobs:
                   label("Everything saves automatically.", 14f, false, 0xFF9FB6CC.toInt())
 
                   section("Voice")
-                  toggle("Calm male voice", "calm_male_voice", true)
-                  slider("Speaking speed", "speech_rate", 0.5f, 0.92f)
-                  slider("Voice pitch", "speech_pitch", 0.5f, 0.85f)
-                  button("Next male voice (if this one sounds wrong)") {
+                  toggle("Use Morex voice styles (off = normal phone voice)", "calm_male_voice", true)
+                  choice("Voice style", listOf("Man (calm)", "Woman", "Old man", "Small boy", "Girl", "Robot"), listOf("man", "woman", "old_man", "boy", "girl", "robot"), "voice_style", "man")
+                  slider("Speaking speed (1.00 = normal for this voice)", "speech_rate_mult", 0.5f)
+                  slider("Voice pitch (1.00 = normal for this voice)", "speech_pitch_mult", 0.5f)
+                  button("Next voice of this style (if it sounds wrong)") {
                       val msg = MorexVoiceEngine.nextVoice(this)
                       MorexVoiceEngine.speak(this, msg)
                   }
                   button("Test the voice") {
                       MorexVoiceEngine.speak(this, "Hello, this is how I sound.")
                   }
+
+                  toggle("Type out what I say and Morex answers", "typewriter", true)
+                  toggle("Buzz when Morex starts listening", "haptics", true)
+                  editBox("What should Morex call you? (for example Ola)", "user_name", "")
 
                   section("Language")
                   note("Morex listens for the language you pick here. If you turn on the second switch, Morex answers in the language you speak, for example Pidgin, Yoruba, Hausa, Igbo or French.")
@@ -5515,10 +5690,11 @@ jobs:
                   }
 
                   section("Messages and calls")
-                  toggle("Read incoming messages aloud", "read_messages", true)
+                  toggle("Read incoming messages aloud (WhatsApp, SMS, Telegram, Messenger)", "read_messages", true)
                   toggle("Ask if I want to reply", "reply_ask", true)
                   toggle("Never start a voice reply with the yes I said to confirm", "strip_yes", true)
                   toggle("Announce who is calling", "caller_announce", true)
+                  toggle("Do not read messages aloud during quiet hours", "msg_quiet", false)
 
                   section("Driving mode")
                   note("When driving mode is on, Morex reads your messages aloud and sends an automatic reply to each person (never to groups, and only once every 30 minutes per person). You can also switch it from the Morex notification.")
@@ -5529,6 +5705,7 @@ jobs:
                   section("Clap finder")
                   toggle("Clap finder (3 claps)", "clap_enabled", true)
                   toggle("Clap finder also works when the screen is on", "clap_screen_on", false)
+                  toggle("Clap finder answers at full volume", "clap_loud", true)
                   choice(
                       "Clap sensitivity",
                       listOf("Low (needs loud claps)", "Normal", "High (hears soft claps)"),
@@ -5563,6 +5740,7 @@ jobs:
                   choice("Quiet hours start (no hourly time)", hours, hourValues, "quiet_start", "23")
                   choice("Quiet hours end", hours, hourValues, "quiet_end", "6")
                   toggle("Thank me when charging starts", "charge_thanks", true)
+                  toggle("Warn me when the battery is low or full", "battery_alerts", true)
                   toggle("Show the floating orb", "orb_overlay", true)
 
                   section("Permissions")
@@ -6645,7 +6823,892 @@ jobs:
               android:notificationTimeout="200" />
           EOF
 
-      - name: Build MOOREX Hub APK v4.1
+      - name: Write v4.5 extras (voice styles, typing effect, new commands)
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/Typewriter.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.TextView
+          import java.util.WeakHashMap
+
+          // Shows text on a TextView letter by letter, like it is being typed.
+          object Typewriter {
+
+              private val main = Handler(Looper.getMainLooper())
+              private val running = WeakHashMap<TextView, Runnable>()
+
+              // prefix is shown at once (for example the question), then text is typed after it.
+              fun type(tv: TextView, text: CharSequence, prefix: CharSequence = "") {
+                  cancel(tv)
+                  val full = text.toString()
+                  val pre = prefix.toString()
+                  val enabled = tv.context.getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("typewriter", true)
+                  if (!enabled || full.length < 4) {
+                      tv.text = pre + full
+                      return
+                  }
+                  val total = full.length
+                  val perTick = Math.max(1, total / 220)
+                  var shown = 0
+                  val r = object : Runnable {
+                      override fun run() {
+                          shown = Math.min(total, shown + perTick)
+                          if (shown < total && Character.isHighSurrogate(full[shown - 1])) shown++
+                          tv.text = pre + full.substring(0, shown)
+                          if (shown < total) {
+                              main.postDelayed(this, 16L)
+                          } else {
+                              running.remove(tv)
+                          }
+                      }
+                  }
+                  running[tv] = r
+                  r.run()
+              }
+
+              fun cancel(tv: TextView) {
+                  val r = running.remove(tv)
+                  if (r != null) main.removeCallbacks(r)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/olamoore/morex/MorexExtras.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.app.AlarmManager
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.location.Geocoder
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.provider.CallLog
+          import android.provider.ContactsContract
+          import android.speech.tts.TextToSpeech
+          import androidx.core.app.NotificationCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+
+          // Extra voice commands and helpers added in v4.5. DeviceCommands calls handle() early in its chain.
+          // Every command here only answers when the sentence matches closely, so older commands keep working.
+          object MorexExtras {
+
+              private const val PREFS = "morex_settings"
+
+              private fun sp(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+              fun handle(ctx: Context, raw: String, t: String): CmdResult? {
+                  return repeatOrShare(ctx, t)
+                      ?: readClipboard(ctx, t)
+                      ?: callMe(ctx, raw)
+                      ?: speedChange(ctx, t)
+                      ?: languageSwitch(ctx, t)
+                      ?: dateCountdown(t)
+                      ?: conversion(t)
+                      ?: weather(ctx, t)
+                      ?: briefing(ctx, t)
+                      ?: missedCalls(ctx, t)
+                      ?: contactNumber(ctx, t)
+                      ?: reminder(ctx, t)
+                      ?: exportHistory(ctx, t)
+              }
+
+              // ------------------------------------------------------------------ small helpers
+
+              private fun httpGet(url: String): String? {
+                  return try {
+                      val c = URL(url).openConnection() as HttpURLConnection
+                      c.connectTimeout = 10000
+                      c.readTimeout = 15000
+                      c.requestMethod = "GET"
+                      val code = c.responseCode
+                      val text = if (code in 200..299) c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else null
+                      c.disconnect()
+                      text
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun num(d: Double): String {
+                  if (d.isNaN() || d.isInfinite()) return "an unknown amount"
+                  val r = Math.round(d * 100.0) / 100.0
+                  if (r == Math.floor(r) && Math.abs(r) < 1.0e12) return r.toLong().toString()
+                  return String.format(Locale.US, "%.2f", r).trimEnd('0').trimEnd('.')
+              }
+
+              private fun plural(n: Long, word: String): String = if (n == 1L) "1 $word" else "$n ${word}s"
+
+              private fun spellDigits(s: String): String {
+                  val out = ArrayList<String>()
+                  for (ch in s) {
+                      if (ch.isDigit()) out.add(ch.toString()) else if (ch == '+') out.add("plus")
+                  }
+                  return out.joinToString(" ")
+              }
+
+              private fun userName(ctx: Context): String = (sp(ctx).getString("user_name", "") ?: "").trim()
+
+              private fun cap(s: String): String = if (s.isEmpty()) s else s.substring(0, 1).uppercase(Locale.US) + s.substring(1)
+
+              // ------------------------------------------------------------------ buzz, clap reply, quiet hours
+
+              @Suppress("DEPRECATION")
+              fun buzz(ctx: Context) {
+                  if (!sp(ctx).getBoolean("haptics", true)) return
+                  try {
+                      val v = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          v.vibrate(VibrationEffect.createOneShot(40L, VibrationEffect.DEFAULT_AMPLITUDE))
+                      } else {
+                          v.vibrate(40L)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun inQuiet(ctx: Context): Boolean {
+                  val p = sp(ctx)
+                  val qs = p.getString("quiet_start", "23")?.toIntOrNull() ?: 23
+                  val qe = p.getString("quiet_end", "6")?.toIntOrNull() ?: 6
+                  val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                  return if (qs > qe) (h >= qs || h < qe) else (h >= qs && h < qe)
+              }
+
+              // The reply to three claps: a different line each time, at full volume if the setting is on.
+              fun clapSpeak(ctx: Context) {
+                  val name = userName(ctx)
+                  val lines = if (name.isNotEmpty()) {
+                      listOf("Hey $name, I'm here.", "I'm here, $name.", "Over here, $name.", "Here I am, $name.")
+                  } else {
+                      listOf("Hey, I'm here.", "I'm here.", "Over here.", "Here I am.")
+                  }
+                  val line = lines[(System.currentTimeMillis() % lines.size).toInt()]
+                  val loud = sp(ctx).getBoolean("clap_loud", true)
+                  val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                  if (!loud || am == null) {
+                      MorexVoiceEngine.speak(ctx, line, "clap-1")
+                      return
+                  }
+                  val old = try { am.getStreamVolume(AudioManager.STREAM_MUSIC) } catch (_: Exception) { -1 }
+                  try { am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0) } catch (_: Exception) {}
+                  MorexVoiceEngine.speakThen(ctx, line, "clap-1", TextToSpeech.QUEUE_FLUSH) {
+                      if (old >= 0) {
+                          try { am.setStreamVolume(AudioManager.STREAM_MUSIC, old, 0) } catch (_: Exception) {}
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------------ battery warnings
+
+              private var lastWarn = 101
+              private var fullSaid = false
+
+              fun onBattery(ctx: Context, i: Intent) {
+                  if (!sp(ctx).getBoolean("battery_alerts", true)) return
+                  val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                  val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                  if (level < 0 || scale <= 0) return
+                  val pct = level * 100 / scale
+                  val status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                  val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+                  if (charging) {
+                      lastWarn = 101
+                      if (pct >= 100 && !fullSaid) {
+                          fullSaid = true
+                          if (!inQuiet(ctx)) {
+                              MorexVoiceEngine.speak(ctx, "The battery is full. You can unplug the charger.", "battery-" + System.nanoTime(), TextToSpeech.QUEUE_ADD)
+                          }
+                      }
+                      if (pct < 95) fullSaid = false
+                      return
+                  }
+                  fullSaid = false
+                  val band = if (pct <= 5) 5 else if (pct <= 10) 10 else if (pct <= 20) 20 else 101
+                  if (band < lastWarn) {
+                      lastWarn = band
+                      if (band <= 10 || !inQuiet(ctx)) {
+                          MorexVoiceEngine.speak(ctx, "The battery is at $pct percent. Please charge your phone.", "battery-" + System.nanoTime(), TextToSpeech.QUEUE_ADD)
+                      }
+                  }
+                  if (pct > 25) lastWarn = 101
+              }
+
+              // ------------------------------------------------------------------ say that again, share, copy
+
+              private fun repeatOrShare(ctx: Context, t: String): CmdResult? {
+                  val repeat = Regex("^(please )?(say that again|say it again|repeat that|repeat it|repeat|come again|what did you say|say again)( please)?$").containsMatchIn(t)
+                  val share = Regex("^(please )?(share|send) (that|this|your answer|the answer|that answer|what you said)( please)?$").containsMatchIn(t)
+                  val copy = Regex("^(please )?copy (that|this|your answer|the answer|what you said)( please)?$").containsMatchIn(t)
+                  if (!repeat && !share && !copy) return null
+                  val last = MorexVoiceEngine.lastSpoken
+                  if (last.isBlank()) return CmdResult("I have not said anything yet.")
+                  if (repeat) return CmdResult(last.take(900))
+                  if (share) {
+                      val send = Intent(Intent.ACTION_SEND)
+                      send.type = "text/plain"
+                      send.putExtra(Intent.EXTRA_TEXT, last)
+                      return CmdResult("Opening share options.", Intent.createChooser(send, "Share Morex answer"))
+                  }
+                  return try {
+                      val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("Morex", last))
+                      CmdResult("Copied.")
+                  } catch (_: Exception) {
+                      CmdResult("Sorry, I could not copy that.")
+                  }
+              }
+
+              private fun readClipboard(ctx: Context, t: String): CmdResult? {
+                  val ask = Regex("^(please )?(read|say|tell me) (out )?(what i copied|what i have copied|my clipboard|the clipboard|what is on my clipboard|what is in my clipboard)( please)?$|^what did i copy$").containsMatchIn(t)
+                  if (!ask) return null
+                  val text = try {
+                      val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
+                  } catch (_: Exception) {
+                      null
+                  }
+                  if (text.isNullOrBlank()) return CmdResult("Your clipboard is empty, or Android is not letting me read it right now.")
+                  return CmdResult("You copied: " + text.take(500))
+              }
+
+              // ------------------------------------------------------------------ name, speed, language
+
+              private fun callMe(ctx: Context, raw: String): CmdResult? {
+                  val m = Regex("^(please )?(call me|you can call me|address me as|my name is) ([A-Za-z]{2,15})[.!]?$", RegexOption.IGNORE_CASE).find(raw.trim()) ?: return null
+                  val name = m.groupValues[3]
+                  val notNames = setOf("back", "later", "now", "tomorrow", "please", "maybe", "again", "tonight", "soon", "home", "first")
+                  if (name.lowercase(Locale.US) in notNames) return null
+                  val nice = cap(name.lowercase(Locale.US))
+                  sp(ctx).edit().putString("user_name", nice).apply()
+                  return CmdResult("Okay, I will call you $nice.")
+              }
+
+              private fun speedChange(ctx: Context, t: String): CmdResult? {
+                  val slower = Regex("^(please )?((speak|talk|read|go) (a bit |a little |much )?(slower|more slowly)|slow down)( please)?$").containsMatchIn(t)
+                  val faster = Regex("^(please )?((speak|talk|read|go) (a bit |a little |much )?(faster|more quickly)|speed up)( please)?$").containsMatchIn(t)
+                  val normal = Regex("^(please )?(speak|talk) normally$|^normal speed$|^reset (your |the )?(speed|voice speed)$").containsMatchIn(t)
+                  if (!slower && !faster && !normal) return null
+                  val p = sp(ctx)
+                  if (normal) {
+                      p.edit().remove("speech_rate_mult").remove("speech_pitch_mult").apply()
+                      return CmdResult("Okay, I am speaking at my normal speed.")
+                  }
+                  val cur = p.getFloat("speech_rate_mult", 1.0f)
+                  val next = (if (slower) cur - 0.12f else cur + 0.12f).coerceIn(0.5f, 1.8f)
+                  p.edit().putFloat("speech_rate_mult", next).apply()
+                  return CmdResult(if (slower) "Okay, I will speak slower." else "Okay, I will speak faster.")
+              }
+
+              private fun languageSwitch(ctx: Context, t: String): CmdResult? {
+                  val m = Regex("^(please )?(listen to me in|listen in|i will speak|i want to speak|switch to|change to|change the language to|set language to) (yoruba|igbo|hausa|french|english|nigerian english|pidgin)( please)?$").find(t) ?: return null
+                  val g = m.groupValues
+                  val lang = g[g.size - 2]
+                  val code: String
+                  val say: String
+                  when (lang) {
+                      "yoruba" -> { code = "yo-NG"; say = "Okay, I will listen in Yoruba." }
+                      "igbo" -> { code = "ig-NG"; say = "Okay, I will listen in Igbo." }
+                      "hausa" -> { code = "ha-NG"; say = "Okay, I will listen in Hausa." }
+                      "french" -> { code = "fr-FR"; say = "Okay, I will listen in French." }
+                      "nigerian english" -> { code = "en-NG"; say = "Okay, I will listen in Nigerian English." }
+                      "pidgin" -> { code = "en-NG"; say = "Pidgin is not a separate listening choice, so I will use Nigerian English." }
+                      else -> { code = "en-US"; say = "Okay, I will listen in English." }
+                  }
+                  sp(ctx).edit().putString("recog_lang", code).apply()
+                  return CmdResult(say)
+              }
+
+              // ------------------------------------------------------------------ days until a date
+
+              private val monthNames = listOf("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december")
+
+              private val holidays = mapOf(
+                  "christmas" to intArrayOf(11, 25),
+                  "new year" to intArrayOf(0, 1),
+                  "new years" to intArrayOf(0, 1),
+                  "boxing" to intArrayOf(11, 26),
+                  "independence" to intArrayOf(9, 1),
+                  "valentine" to intArrayOf(1, 14),
+                  "valentines" to intArrayOf(1, 14),
+                  "workers" to intArrayOf(4, 1),
+                  "democracy" to intArrayOf(5, 12),
+                  "childrens" to intArrayOf(4, 27)
+              )
+
+              private fun monthIndex(word: String): Int {
+                  if (word.length < 3) return -1
+                  return monthNames.indexOfFirst { it == word || (word.length == 3 && it.startsWith(word)) }
+              }
+
+              private fun dateCountdown(t: String): CmdResult? {
+                  val m = Regex("^(please )?(how many days|how many sleeps|how long) (are there |is it |is left |left )?(until|till|to|before)( the)? (.+)$").find(t)
+                      ?: Regex("^(please )?(when is|what day is|what date is)( the)? (.+)$").find(t)
+                      ?: return null
+                  val target = m.groupValues[m.groupValues.size - 1].trim()
+                  val key = target.replace("'", "").replace("\u2019", "").removeSuffix(" day").trim()
+                  var month = -1
+                  var day = -1
+                  val hol = holidays[key]
+                  if (hol != null) {
+                      month = hol[0]
+                      day = hol[1]
+                  } else {
+                      val a = Regex("^(\\d{1,2})(?:st|nd|rd|th)?(?: of)? ([a-z]+)$").find(target)
+                      val b = Regex("^([a-z]+) (\\d{1,2})(?:st|nd|rd|th)?$").find(target)
+                      if (a != null) {
+                          month = monthIndex(a.groupValues[2])
+                          day = a.groupValues[1].toInt()
+                      } else if (b != null) {
+                          month = monthIndex(b.groupValues[1])
+                          day = b.groupValues[2].toInt()
+                      }
+                  }
+                  if (month < 0 || day < 1 || day > 31) return null
+
+                  val today = Calendar.getInstance()
+                  today.set(Calendar.HOUR_OF_DAY, 0)
+                  today.set(Calendar.MINUTE, 0)
+                  today.set(Calendar.SECOND, 0)
+                  today.set(Calendar.MILLISECOND, 0)
+                  val cal = Calendar.getInstance()
+                  cal.set(today.get(Calendar.YEAR), month, day, 0, 0, 0)
+                  cal.set(Calendar.MILLISECOND, 0)
+                  if (cal.get(Calendar.MONTH) != month) return null
+                  if (cal.before(today)) cal.add(Calendar.YEAR, 1)
+                  val days = Math.round((cal.timeInMillis - today.timeInMillis) / 86400000.0)
+                  val when2 = SimpleDateFormat("EEEE, MMMM d", Locale.US).format(cal.time)
+                  val label = cap(target)
+                  val say = when (days) {
+                      0L -> "$label is today."
+                      1L -> "$label is tomorrow, $when2."
+                      else -> "There are $days days until $label. That is $when2."
+                  }
+                  return CmdResult(say)
+              }
+
+              // ------------------------------------------------------------------ unit and money conversion
+
+              private class UnitDef(val kind: String, val factor: Double)
+
+              private val unitMap = HashMap<String, UnitDef>()
+              private val currencyMap = HashMap<String, String>()
+
+              private fun addUnits(kind: String, factor: Double, vararg names: String) {
+                  for (n in names) unitMap[n] = UnitDef(kind, factor)
+              }
+
+              private fun addCurrency(code: String, vararg names: String) {
+                  for (n in names) currencyMap[n] = code
+              }
+
+              init {
+                  addUnits("len", 0.001, "millimeter", "millimeters", "millimetre", "millimetres", "mm")
+                  addUnits("len", 0.01, "centimeter", "centimeters", "centimetre", "centimetres", "cm")
+                  addUnits("len", 1.0, "meter", "meters", "metre", "metres")
+                  addUnits("len", 1000.0, "kilometer", "kilometers", "kilometre", "kilometres", "km")
+                  addUnits("len", 0.0254, "inch", "inches")
+                  addUnits("len", 0.3048, "foot", "feet", "ft")
+                  addUnits("len", 0.9144, "yard", "yards")
+                  addUnits("len", 1609.344, "mile", "miles")
+                  addUnits("mass", 0.001, "gram", "grams")
+                  addUnits("mass", 1.0, "kilogram", "kilograms", "kilo", "kilos", "kg")
+                  addUnits("mass", 0.45359237, "pound", "pounds", "lb", "lbs")
+                  addUnits("mass", 0.028349523, "ounce", "ounces", "oz")
+                  addUnits("mass", 1000.0, "tonne", "tonnes")
+                  addUnits("vol", 0.001, "milliliter", "milliliters", "millilitre", "millilitres", "ml")
+                  addUnits("vol", 1.0, "liter", "liters", "litre", "litres")
+                  addUnits("vol", 3.785411784, "gallon", "gallons")
+                  addUnits("speed", 0.2777778, "km/h", "kph", "kilometers per hour", "kilometres per hour")
+                  addUnits("speed", 0.44704, "mph", "miles per hour")
+                  addUnits("speed", 1.0, "m/s", "meters per second", "metres per second")
+                  addUnits("temp", 1.0, "celsius", "degrees celsius", "degree celsius", "centigrade")
+                  addUnits("temp", 2.0, "fahrenheit", "degrees fahrenheit", "degree fahrenheit")
+                  addUnits("temp", 3.0, "kelvin")
+                  addCurrency("NGN", "naira", "nairas", "ngn", "nigerian naira")
+                  addCurrency("USD", "dollar", "dollars", "usd", "us dollar", "us dollars", "american dollar", "american dollars")
+                  addCurrency("EUR", "euro", "euros", "eur")
+                  addCurrency("GBP", "british pound", "british pounds", "pound sterling", "pounds sterling", "gbp")
+                  addCurrency("GHS", "cedi", "cedis", "ghana cedi", "ghana cedis")
+                  addCurrency("ZAR", "rand", "south african rand")
+                  addCurrency("JPY", "yen", "japanese yen")
+                  addCurrency("CAD", "canadian dollar", "canadian dollars")
+                  addCurrency("XOF", "cfa", "cfa franc", "cfa francs")
+              }
+
+              private fun tempConvert(v: Double, from: Double, to: Double): Double {
+                  val c = when (from.toInt()) {
+                      2 -> (v - 32.0) * 5.0 / 9.0
+                      3 -> v - 273.15
+                      else -> v
+                  }
+                  return when (to.toInt()) {
+                      2 -> c * 9.0 / 5.0 + 32.0
+                      3 -> c + 273.15
+                      else -> c
+                  }
+              }
+
+              private fun conversion(t: String): CmdResult? {
+                  val e = t.replace(",", "")
+                  val m = Regex("^(please )?(convert |how much is |what is |what's )?(-?\\d+(?:\\.\\d+)?) ?([a-z/ ]+?) (to|in|into) ([a-z/ ]+)$").find(e) ?: return null
+                  val amount = m.groupValues[3].toDoubleOrNull() ?: return null
+                  val fromName = m.groupValues[4].trim()
+                  val toName = m.groupValues[6].trim()
+
+                  val toCurrency = currencyMap[toName] ?: (if ((toName == "pound" || toName == "pounds") && currencyMap[fromName] != null) "GBP" else null)
+                  val fromCurrency = currencyMap[fromName] ?: (if ((fromName == "pound" || fromName == "pounds") && toCurrency != null) "GBP" else null)
+                  if (fromCurrency != null && toCurrency != null) {
+                      return CmdResult("Checking the exchange rate.", null, null, task = { currencyText(amount, fromCurrency, toCurrency, fromName, toName) })
+                  }
+
+                  val a = unitMap[fromName] ?: return null
+                  val b = unitMap[toName] ?: return null
+                  if (a.kind != b.kind) return CmdResult("Sorry, I cannot convert $fromName to $toName.")
+                  val result = if (a.kind == "temp") tempConvert(amount, a.factor, b.factor) else amount * a.factor / b.factor
+                  return CmdResult(num(amount) + " " + fromName + " is about " + num(result) + " " + toName + ".")
+              }
+
+              private fun currencyText(amount: Double, from: String, to: String, fromName: String, toName: String): String {
+                  val body = httpGet("https://open.er-api.com/v6/latest/USD") ?: return "I could not get exchange rates. Please check your internet."
+                  return try {
+                      val rates = JSONObject(body).getJSONObject("rates")
+                      val out = amount / rates.getDouble(from) * rates.getDouble(to)
+                      num(amount) + " " + fromName + " is about " + num(out) + " " + toName + ". Rates come from the internet and can change."
+                  } catch (_: Exception) {
+                      "I could not read the exchange rates."
+                  }
+              }
+
+              // ------------------------------------------------------------------ weather
+
+              private fun wmo(code: Int): String {
+                  return when (code) {
+                      0 -> "clear skies"
+                      1 -> "mostly clear skies"
+                      2 -> "partly cloudy skies"
+                      3 -> "overcast skies"
+                      45, 48 -> "fog"
+                      51, 53, 55, 56, 57 -> "drizzle"
+                      61, 63, 65, 66, 67 -> "rain"
+                      71, 73, 75, 77 -> "snow"
+                      80, 81, 82 -> "rain showers"
+                      85, 86 -> "snow showers"
+                      95, 96, 99 -> "thunderstorms"
+                      else -> "mixed weather"
+                  }
+              }
+
+              private fun weather(ctx: Context, t: String): CmdResult? {
+                  val asks = (t.contains("weather") || t.contains("forecast") || t.startsWith("will it rain") ||
+                      t.startsWith("is it going to rain") || t.startsWith("is it raining")) && t.split(" ").size <= 9
+                  if (!asks) return null
+                  val inM = Regex("\\bin ([a-z ]{2,30}?)( today| now| tomorrow| right now| outside)*$").find(t)
+                  val place: String? = inM?.groupValues?.get(1)?.trim()
+                  if (place == null && !DeviceCommands.hasLocationPermission(ctx)) {
+                      return CmdResult(
+                          "I need permission to use your location for the weather.",
+                          null,
+                          arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                      )
+                  }
+                  val tomorrow = t.contains("tomorrow")
+                  return CmdResult("Checking the weather.", null, null, task = { weatherText(ctx, place, tomorrow) })
+              }
+
+              private fun weatherText(ctx: Context, place: String?, tomorrow: Boolean): String {
+                  try {
+                      val lat: Double
+                      val lon: Double
+                      var name: String
+                      if (place != null) {
+                          val g = httpGet("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + Uri.encode(place))
+                              ?: return "I could not reach the weather service. Please check your internet."
+                          val arr = JSONObject(g).optJSONArray("results")
+                          if (arr == null || arr.length() == 0) return "I could not find a place called $place."
+                          val o = arr.getJSONObject(0)
+                          lat = o.getDouble("latitude")
+                          lon = o.getDouble("longitude")
+                          name = o.optString("name", place)
+                      } else {
+                          val loc = DeviceCommands.bestLocation(ctx) ?: DeviceCommands.freshLocation(ctx)
+                              ?: return "I could not find your location. Please turn on location and try again."
+                          lat = loc.latitude
+                          lon = loc.longitude
+                          name = "your area"
+                          try {
+                              @Suppress("DEPRECATION")
+                              val l = Geocoder(ctx, Locale.getDefault()).getFromLocation(lat, lon, 1)
+                              val a = if (l != null && l.isNotEmpty()) l[0] else null
+                              val city = a?.locality ?: a?.subAdminArea
+                              if (!city.isNullOrBlank()) name = city
+                          } catch (_: Exception) {
+                          }
+                      }
+                      val url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon +
+                          "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m" +
+                          "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+                          "&timezone=auto&forecast_days=2"
+                      val body = httpGet(url) ?: return "I could not reach the weather service. Please check your internet."
+                      val j = JSONObject(body)
+                      val d = j.getJSONObject("daily")
+                      val idx = if (tomorrow) 1 else 0
+                      val hi = Math.round(d.getJSONArray("temperature_2m_max").getDouble(idx))
+                      val lo = Math.round(d.getJSONArray("temperature_2m_min").getDouble(idx))
+                      val rain = Math.round(d.getJSONArray("precipitation_probability_max").optDouble(idx, 0.0))
+                      val dayDesc = wmo(d.getJSONArray("weather_code").getInt(idx))
+                      val sb = StringBuilder()
+                      if (tomorrow) {
+                          sb.append("Tomorrow in ").append(name).append(": ").append(dayDesc).append(", ")
+                      } else {
+                          val cur = j.getJSONObject("current")
+                          val temp = Math.round(cur.getDouble("temperature_2m"))
+                          sb.append("Right now in ").append(name).append(" it is ").append(temp).append(" degrees Celsius with ")
+                              .append(wmo(cur.getInt("weather_code"))).append(". Today ")
+                      }
+                      sb.append("the high is ").append(hi).append(" and the low is ").append(lo)
+                          .append(", with a ").append(rain).append(" percent chance of rain.")
+                      return sb.toString()
+                  } catch (_: Exception) {
+                      return "I could not get the weather right now."
+                  }
+              }
+
+              // ------------------------------------------------------------------ good morning briefing
+
+              private fun briefing(ctx: Context, t: String): CmdResult? {
+                  val asks = Regex("^good morning( morex| moorex| more x)?$|^(morning briefing|my briefing|brief me|give me (my |a )?(morning )?briefing)( please)?$").containsMatchIn(t)
+                  if (!asks) return null
+                  return CmdResult("One moment.", null, null, task = { briefingText(ctx) })
+              }
+
+              private fun briefingText(ctx: Context): String {
+                  val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                  val hello = if (h < 12) "Good morning" else if (h < 17) "Good afternoon" else "Good evening"
+                  val name = userName(ctx)
+                  val sb = StringBuilder(hello)
+                  if (name.isNotEmpty()) sb.append(", ").append(name)
+                  sb.append(". It is ").append(SimpleDateFormat("h:mm a", Locale.US).format(Date()))
+                      .append(" on ").append(SimpleDateFormat("EEEE, MMMM d", Locale.US).format(Date())).append(". ")
+                  try {
+                      val b = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      if (b != null) {
+                          val level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                          val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                          if (level >= 0 && scale > 0) sb.append("Your battery is at ").append(level * 100 / scale).append(" percent. ")
+                      }
+                  } catch (_: Exception) {
+                  }
+                  if (DeviceCommands.hasLocationPermission(ctx)) sb.append(weatherText(ctx, null, false))
+                  return sb.toString().trim()
+              }
+
+              // ------------------------------------------------------------------ missed calls and contact numbers
+
+              private fun missedCalls(ctx: Context, t: String): CmdResult? {
+                  val asks = Regex("^(please )?(do i have |did i have |are there |any |show |tell me |read )?(any |my )?(missed calls?)( today)?$|^who called me$|^who called$").containsMatchIn(t)
+                  if (!asks) return null
+                  if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALL_LOG) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      return CmdResult("I need permission to read your call log.", null, arrayOf(Manifest.permission.READ_CALL_LOG))
+                  }
+                  return CmdResult("Checking your calls.", null, null, task = { missedText(ctx) })
+              }
+
+              private fun ago(ms: Long): String {
+                  val mins = (System.currentTimeMillis() - ms) / 60000L
+                  return when {
+                      mins < 1L -> "just now"
+                      mins < 60L -> plural(mins, "minute") + " ago"
+                      mins < 1440L -> plural(mins / 60L, "hour") + " ago"
+                      else -> plural(mins / 1440L, "day") + " ago"
+                  }
+              }
+
+              private fun missedText(ctx: Context): String {
+                  val rows = ArrayList<Pair<String, Long>>()
+                  try {
+                      val cur = ctx.contentResolver.query(
+                          CallLog.Calls.CONTENT_URI,
+                          arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.DATE),
+                          CallLog.Calls.TYPE + "=?",
+                          arrayOf(CallLog.Calls.MISSED_TYPE.toString()),
+                          CallLog.Calls.DATE + " DESC"
+                      )
+                      cur?.use { c ->
+                          while (c.moveToNext() && rows.size < 3) {
+                              val number = c.getString(0) ?: ""
+                              val cached = c.getString(1)
+                              val label = if (!cached.isNullOrBlank()) cached else if (number.isNotBlank()) spellDigits(number) else "an unknown number"
+                              rows.add(Pair(label, c.getLong(2)))
+                          }
+                      }
+                  } catch (_: Exception) {
+                      return "I could not read your call log."
+                  }
+                  if (rows.isEmpty()) return "You have no missed calls."
+                  val sb = StringBuilder("Your latest missed calls. ")
+                  for (r in rows) sb.append(r.first).append(", ").append(ago(r.second)).append(". ")
+                  return sb.toString().trim()
+              }
+
+              private fun contactNumber(ctx: Context, t: String): CmdResult? {
+                  val m1 = Regex("^(please )?(what is|what's|give me|tell me|read out|read) (the )?(phone )?number (of|for) (.+)$").find(t)
+                  val m2 = Regex("^(please )?(what is|what's|give me|tell me) (.+?)'s (phone )?number$").find(t)
+                  val name = (if (m1 != null) m1.groupValues[6] else if (m2 != null) m2.groupValues[3] else return null).trim()
+                  if (name.isEmpty() || name == "my" || name == "me" || name.startsWith("my ")) return null
+                  if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      return CmdResult("I need permission to read your contacts.", null, arrayOf(Manifest.permission.READ_CONTACTS))
+                  }
+                  return CmdResult("Looking for $name.", null, null, task = { numberText(ctx, name) })
+              }
+
+              private fun numberText(ctx: Context, name: String): String {
+                  try {
+                      val uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(name))
+                      val cur = ctx.contentResolver.query(
+                          uri,
+                          arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+                          null, null, null
+                      )
+                      var who = ""
+                      var number = ""
+                      if (cur != null) {
+                          try {
+                              if (cur.moveToFirst()) {
+                                  who = cur.getString(0) ?: ""
+                                  number = cur.getString(1) ?: ""
+                              }
+                          } finally {
+                              cur.close()
+                          }
+                      }
+                      if (number.isBlank()) return "I could not find a number for $name."
+                      return who + "'s number is " + spellDigits(number) + "."
+                  } catch (_: Exception) {
+                      return "I could not search your contacts."
+                  }
+              }
+
+              // ------------------------------------------------------------------ reminders
+
+              private fun remPrefs(ctx: Context) = ctx.applicationContext.getSharedPreferences("morex_reminders", Context.MODE_PRIVATE)
+
+              private fun loadReminders(ctx: Context): JSONArray {
+                  return try { JSONArray(remPrefs(ctx).getString("list", "[]")) } catch (_: Exception) { JSONArray() }
+              }
+
+              private fun saveReminders(ctx: Context, arr: JSONArray) {
+                  remPrefs(ctx).edit().putString("list", arr.toString()).apply()
+              }
+
+              private fun alarmIntent(ctx: Context, id: Int, text: String): PendingIntent {
+                  val i = Intent(ctx, HubKeepAliveService::class.java).setAction(HubKeepAliveService.ACTION_REMINDER)
+                  i.putExtra("rid", id)
+                  i.putExtra("rtext", text)
+                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      PendingIntent.getForegroundService(ctx, id, i, flags)
+                  } else {
+                      PendingIntent.getService(ctx, id, i, flags)
+                  }
+              }
+
+              private fun schedule(ctx: Context, id: Int, at: Long, text: String) {
+                  val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val pi = alarmIntent(ctx, id, text)
+                  val show = PendingIntent.getActivity(ctx, id, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                  try {
+                      am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi)
+                  } catch (_: Exception) {
+                      try { am.set(AlarmManager.RTC_WAKEUP, at, pi) } catch (_: Exception) {}
+                  }
+              }
+
+              private fun addReminder(ctx: Context, at: Long, text: String) {
+                  val id = ((System.currentTimeMillis() / 1000L) % 1000000000L).toInt()
+                  val arr = loadReminders(ctx)
+                  arr.put(JSONObject().put("id", id).put("at", at).put("text", text))
+                  saveReminders(ctx, arr)
+                  schedule(ctx, id, at, text)
+              }
+
+              // Called when the service starts, so reminders survive a restart of the phone.
+              fun rescheduleReminders(ctx: Context) {
+                  try {
+                      val now = System.currentTimeMillis()
+                      val keep = JSONArray()
+                      val arr = loadReminders(ctx)
+                      for (k in 0 until arr.length()) {
+                          val o = arr.optJSONObject(k) ?: continue
+                          if (o.optLong("at", 0L) > now) {
+                              keep.put(o)
+                              schedule(ctx, o.optInt("id"), o.optLong("at"), o.optString("text"))
+                          }
+                      }
+                      saveReminders(ctx, keep)
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun fireReminder(ctx: Context, intent: Intent?) {
+                  val id = intent?.getIntExtra("rid", 0) ?: 0
+                  val text = intent?.getStringExtra("rtext") ?: return
+                  try {
+                      val keep = JSONArray()
+                      val arr = loadReminders(ctx)
+                      for (k in 0 until arr.length()) {
+                          val o = arr.optJSONObject(k) ?: continue
+                          if (o.optInt("id") != id) keep.put(o)
+                      }
+                      saveReminders(ctx, keep)
+                  } catch (_: Exception) {
+                  }
+                  MorexVoiceEngine.speak(ctx, "Reminder. $text.", "reminder-" + System.nanoTime(), TextToSpeech.QUEUE_ADD)
+                  try {
+                      val n = NotificationCompat.Builder(ctx, HubKeepAliveService.CHANNEL_ID)
+                          .setContentTitle("Reminder")
+                          .setContentText(text)
+                          .setSmallIcon(R.drawable.ic_morex)
+                          .setAutoCancel(true)
+                          .build()
+                      (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(id, n)
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun cancelAllReminders(ctx: Context) {
+                  try {
+                      val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      val arr = loadReminders(ctx)
+                      for (k in 0 until arr.length()) {
+                          val o = arr.optJSONObject(k) ?: continue
+                          try { am.cancel(alarmIntent(ctx, o.optInt("id"), o.optString("text"))) } catch (_: Exception) {}
+                      }
+                  } catch (_: Exception) {
+                  }
+                  saveReminders(ctx, JSONArray())
+              }
+
+              private fun listReminders(ctx: Context): CmdResult {
+                  val arr = loadReminders(ctx)
+                  val now = System.currentTimeMillis()
+                  val f = SimpleDateFormat("EEEE h:mm a", Locale.US)
+                  val parts = ArrayList<String>()
+                  for (k in 0 until arr.length()) {
+                      val o = arr.optJSONObject(k) ?: continue
+                      if (o.optLong("at", 0L) > now) parts.add(o.optString("text") + " on " + f.format(Date(o.optLong("at"))))
+                  }
+                  if (parts.isEmpty()) return CmdResult("You have no reminders.")
+                  return CmdResult("You have " + plural(parts.size.toLong(), "reminder") + ". " + parts.joinToString(". ") + ".")
+              }
+
+              private fun reminder(ctx: Context, t: String): CmdResult? {
+                  if (Regex("^(please )?(what are|list|read|show) (my )?reminders$").containsMatchIn(t)) return listReminders(ctx)
+                  if (Regex("^(please )?(clear|delete|cancel|remove) (all )?(my )?reminders$").containsMatchIn(t)) {
+                      cancelAllReminders(ctx)
+                      return CmdResult("Okay, I have cleared your reminders.")
+                  }
+                  val m = Regex("^(please )?remind me (.+)$").find(t) ?: return null
+                  var rest = " " + m.groupValues[2].replace("p.m.", "pm").replace("a.m.", "am").replace("p m", "pm").replace("a m", "am") + " "
+                  val now = Calendar.getInstance()
+                  val tomorrow = rest.contains(" tomorrow ")
+                  val tonight = rest.contains(" tonight ")
+                  var target: Calendar? = null
+                  val words = mapOf("a" to 1, "an" to 1, "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "ten" to 10, "fifteen" to 15, "twenty" to 20, "thirty" to 30)
+
+                  val rel = Regex(" in (\\d+|a|an|one|two|three|four|five|six|ten|fifteen|twenty|thirty) (second|seconds|minute|minutes|min|mins|hour|hours|hr|hrs|day|days)( |$)").find(rest)
+                  val abs = Regex(" (?:at|by|around) (\\d{1,2})(?::(\\d{2}))?\\s?(am|pm)?( |$)").find(rest)
+                  if (rel != null) {
+                      val n = rel.groupValues[1].toIntOrNull() ?: (words[rel.groupValues[1]] ?: 1)
+                      val unit = rel.groupValues[2]
+                      val c = Calendar.getInstance()
+                      when {
+                          unit.startsWith("sec") -> c.add(Calendar.SECOND, n)
+                          unit.startsWith("min") -> c.add(Calendar.MINUTE, n)
+                          unit.startsWith("h") -> c.add(Calendar.HOUR_OF_DAY, n)
+                          else -> c.add(Calendar.DAY_OF_YEAR, n)
+                      }
+                      target = c
+                      rest = rest.removeRange(rel.range)
+                  } else if (abs != null) {
+                      val hh = abs.groupValues[1].toInt()
+                      val mm = abs.groupValues[2].ifEmpty { "0" }.toInt()
+                      val ap = abs.groupValues[3]
+                      if (hh > 23 || mm > 59) return CmdResult("Sorry, I did not understand that time.")
+                      fun at(h: Int): Calendar {
+                          val c = Calendar.getInstance()
+                          if (tomorrow) c.add(Calendar.DAY_OF_YEAR, 1)
+                          c.set(Calendar.HOUR_OF_DAY, h)
+                          c.set(Calendar.MINUTE, mm)
+                          c.set(Calendar.SECOND, 0)
+                          c.set(Calendar.MILLISECOND, 0)
+                          return c
+                      }
+                      var h = hh
+                      if (ap == "pm" && h < 12) h += 12
+                      if (ap == "am" && h == 12) h = 0
+                      if (ap.isEmpty() && tonight && hh in 1..11) h = hh + 12
+                      var c = at(h)
+                      if (ap.isEmpty() && !tonight && !tomorrow && hh in 1..11) {
+                          val c2 = at(hh + 12)
+                          if (!c.after(now) && c2.after(now)) c = c2
+                      }
+                      if (!c.after(now)) c.add(Calendar.DAY_OF_YEAR, 1)
+                      target = c
+                      rest = rest.removeRange(abs.range)
+                  }
+                  val at = target ?: return CmdResult("When should I remind you? For example, say remind me to call mum at 5 pm, or in 10 minutes.")
+
+                  var task = rest.replace(" tomorrow ", " ").replace(" tonight ", " ").replace(" today ", " ").trim()
+                  task = task.removePrefix("to ").removePrefix("that ").removePrefix("about ").trim()
+                  if (task.isEmpty()) task = "your reminder"
+                  addReminder(ctx, at.timeInMillis, task)
+
+                  val sameDay = at.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR) && at.get(Calendar.YEAR) == now.get(Calendar.YEAR)
+                  val whenText = SimpleDateFormat("h:mm a", Locale.US).format(at.time) + (if (sameDay) "" else " " + SimpleDateFormat("EEEE", Locale.US).format(at.time))
+                  return CmdResult("Okay, I will remind you to $task at $whenText.")
+              }
+
+              // ------------------------------------------------------------------ share conversation history
+
+              private fun exportHistory(ctx: Context, t: String): CmdResult? {
+                  val asks = Regex("^(please )?(export|share|send)( me)?( my| the| our)?( conversation| chat)? history( please)?$").containsMatchIn(t)
+                  if (!asks) return null
+                  val items = HistoryStore.all(ctx).sortedByDescending { it.time }.take(30)
+                  if (items.isEmpty()) return CmdResult("You have no saved conversation history yet.")
+                  val f = SimpleDateFormat("d MMM yyyy, h:mm a", Locale.US)
+                  val sb = StringBuilder("Morex conversation history\n\n")
+                  for (item in items) {
+                      sb.append(f.format(Date(item.time))).append("\nYou: ").append(item.q).append("\nMorex: ").append(item.a).append("\n\n")
+                  }
+                  val send = Intent(Intent.ACTION_SEND)
+                  send.type = "text/plain"
+                  send.putExtra(Intent.EXTRA_TEXT, sb.toString())
+                  return CmdResult("Opening share options for your history.", Intent.createChooser(send, "Share Morex history"))
+              }
+          }
+          EOF
+
+      - name: Build MOOREX Hub APK v4.5
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -6664,17 +7727,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v4.1 Artifact
+      - name: Upload MOOREX Hub v4.5 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v4.1-APK
+          name: MOOREX-Hub-v4.5-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v4.1
+      - name: Publish Release v4.5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v4.1.apk
-          gh release create "hub-v4-1-${{ github.run_number }}" MOOREX-Hub-v4.1.apk \
-            --title "MOOREX Hub APK v4.1 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v4.1: calm male voice everywhere; scroll up and down by voice; exact GPS location said aloud with accuracy; directions from your exact location through Google Maps. Plus all v4.0 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v4.5.apk
+          gh release create "hub-v4-5-${{ github.run_number }}" MOOREX-Hub-v4.5.apk \
+            --title "MOOREX Hub APK v4.5 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v4.5: six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.1 features."
