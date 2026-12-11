@@ -338,17 +338,27 @@ jobs:
                   android:pathData="M18,0 H78 A18,18 0 0 1 96,18 V78 A18,18 0 0 1 78,96 H18 A18,18 0 0 1 0,78 V18 A18,18 0 0 1 18,0 Z" />
               <path
                   android:fillColor="#00000000"
+                  android:strokeColor="#7C4DFF"
+                  android:strokeWidth="4"
+                  android:strokeLineCap="round"
+                  android:pathData="M48,10 A38,38 0 1 1 15,67" />
+              <path
+                  android:fillColor="#00000000"
                   android:strokeColor="#2EE6A8"
                   android:strokeWidth="5"
-                  android:pathData="M48,18 A30,30 0 1 1 47.99,18 Z" />
+                  android:strokeLineCap="round"
+                  android:pathData="M48,20 A28,28 0 1 1 22,58" />
               <path
                   android:fillColor="#00000000"
                   android:strokeColor="#9FB6CC"
-                  android:strokeWidth="3"
-                  android:pathData="M48,28 A20,20 0 1 1 47.99,28 Z" />
+                  android:strokeWidth="2.5"
+                  android:pathData="M48,30 A18,18 0 1 1 47.99,30 Z" />
               <path
                   android:fillColor="#2EE6A8"
-                  android:pathData="M48,40 A8,8 0 1 1 47.99,40 Z" />
+                  android:pathData="M48,41 A7,7 0 1 1 47.99,41 Z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M44,43 A2.5,2.5 0 1 1 43.99,43 Z" />
           </vector>
           EOF
 
@@ -439,6 +449,11 @@ jobs:
                       fireDone(utteranceId)
                       @Suppress("DEPRECATION")
                       externalListener?.onError(utteranceId)
+                  }
+
+                  // Speech was stopped (for example by a tap on the orb). Only passed on; it never runs "then" callbacks.
+                  override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                      externalListener?.onStop(utteranceId, interrupted)
                   }
 
                   // Word by word progress (Android 8 and newer). The web page uses it to move the mouth.
@@ -1732,13 +1747,22 @@ jobs:
           import kotlin.math.sin
 
           // Shared live state for the floating orb: 0 = idle, 1 = listening, 2 = thinking, 3 = speaking
+          // progress: -1 = no countdown, otherwise the share of the waiting time that is left (1 down to 0)
+          // level: how loud the voice is right now (0 to 1)
           object OrbBus {
               @Volatile
               var mode = 0
+
+              @Volatile
+              var progress = -1f
+
+              @Volatile
+              var level = 0f
           }
 
-          // Glass sphere with a rotating light ring. The centre shows the state:
-          // breathing core (idle), equaliser bars (listening), orbiting dots (thinking), voice wave (speaking).
+          // Aurora orb: glass sphere with two drifting coloured lights, a ring of ticks that glows and dances with the voice,
+          // a rotating light ribbon, and a gold countdown ring while Morex is waiting for you.
+          // The centre shows the state: breathing core (idle), voice bars (listening), orbiting dots (thinking), wave (speaking).
           class OrbView(ctx: Context) : View(ctx) {
 
               var mode: Int = 0
@@ -1748,11 +1772,49 @@ jobs:
                   }
 
               var followBus: Boolean = false
+              var progress: Float = -1f
+              var level: Float = 0f
+
+              private class Palette(val a: IntArray, val b: IntArray)
+
+              private fun paletteFor(name: String): Palette {
+                  return when (name) {
+                      "classic" -> Palette(
+                          intArrayOf(0xFF2EE6A8.toInt(), 0xFFFFB020.toInt(), 0xFF8AB4FF.toInt(), 0xFF35F0C0.toInt()),
+                          intArrayOf(0xFF0FA5A0.toInt(), 0xFFFF6A00.toInt(), 0xFF4F7CFF.toInt(), 0xFF2D9CFF.toInt())
+                      )
+                      "royal" -> Palette(
+                          intArrayOf(0xFFB388FF.toInt(), 0xFFFFD54F.toInt(), 0xFFB39DDB.toInt(), 0xFFFFE082.toInt()),
+                          intArrayOf(0xFF6A1B9A.toInt(), 0xFFFF8F00.toInt(), 0xFF5E35B1.toInt(), 0xFFAB47BC.toInt())
+                      )
+                      "ice" -> Palette(
+                          intArrayOf(0xFF80D8FF.toInt(), 0xFFE1F5FE.toInt(), 0xFFB3E5FC.toInt(), 0xFF18FFFF.toInt()),
+                          intArrayOf(0xFF0091EA.toInt(), 0xFF40C4FF.toInt(), 0xFF2962FF.toInt(), 0xFF00B8D4.toInt())
+                      )
+                      "sunset" -> Palette(
+                          intArrayOf(0xFFFF8A65.toInt(), 0xFFFFD180.toInt(), 0xFFF48FB1.toInt(), 0xFFFFAB91.toInt()),
+                          intArrayOf(0xFFD81B60.toInt(), 0xFFFF6D00.toInt(), 0xFFAD1457.toInt(), 0xFFFF5252.toInt())
+                      )
+                      else -> Palette(
+                          intArrayOf(0xFF2EE6A8.toInt(), 0xFFFFC857.toInt(), 0xFF6EC1FF.toInt(), 0xFF3CFFC9.toInt()),
+                          intArrayOf(0xFF7C4DFF.toInt(), 0xFFFF4D8D.toInt(), 0xFF5B5BFF.toInt(), 0xFF2D9CFF.toInt())
+                      )
+                  }
+              }
+
+              private var palette = paletteFor("aurora")
+              private var themeName = ""
+              private var themeCheckedAt = 0L
 
               private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
               private val spherePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val blobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
               private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
               private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeCap = Paint.Cap.ROUND
+              }
+              private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                   style = Paint.Style.STROKE
                   strokeCap = Paint.Cap.ROUND
               }
@@ -1761,41 +1823,67 @@ jobs:
 
               private var cachedW = 0
               private var cachedAccent = 0
+              private var cachedAccent2 = 0
               private var glowShader: Shader? = null
               private var sphereShader: Shader? = null
               private var sweepShader: Shader? = null
+              private var blobAShader: Shader? = null
+              private var blobBShader: Shader? = null
+              private var smooth = 0f
 
               private fun withAlpha(c: Int, a: Int): Int = (c and 0x00FFFFFF) or (a.coerceIn(0, 255) shl 24)
 
+              private fun refreshTheme(now: Long) {
+                  if (now - themeCheckedAt < 1500L && themeName.isNotEmpty()) return
+                  themeCheckedAt = now
+                  val name = context.getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getString("orb_theme", "aurora") ?: "aurora"
+                  if (name != themeName) {
+                      themeName = name
+                      palette = paletteFor(name)
+                      cachedW = 0
+                  }
+              }
+
               private fun ensureShaders(cx: Float, cy: Float, r: Float, accent: Int, accent2: Int) {
-                  if (cachedW == width && cachedAccent == accent && glowShader != null) return
+                  if (cachedW == width && cachedAccent == accent && cachedAccent2 == accent2 && glowShader != null) return
                   cachedW = width
                   cachedAccent = accent
+                  cachedAccent2 = accent2
                   glowShader = RadialGradient(
                       cx, cy, r,
-                      intArrayOf(withAlpha(accent, 255), withAlpha(accent, 0)),
-                      floatArrayOf(0.60f, 1f), Shader.TileMode.CLAMP
+                      intArrayOf(withAlpha(accent, 255), withAlpha(accent2, 0)),
+                      floatArrayOf(0.55f, 1f), Shader.TileMode.CLAMP
                   )
                   sphereShader = RadialGradient(
-                      cx - r * 0.22f, cy - r * 0.30f, r * 0.95f,
-                      intArrayOf(0xFF22365F.toInt(), 0xFF0C1630.toInt(), 0xFF050914.toInt()),
+                      cx - r * 0.20f, cy - r * 0.28f, r * 0.85f,
+                      intArrayOf(0xFF1B2B52.toInt(), 0xFF0A1226.toInt(), 0xFF03060F.toInt()),
                       floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
                   )
                   sweepShader = SweepGradient(
                       cx, cy,
-                      intArrayOf(withAlpha(accent2, 0), withAlpha(accent, 230), withAlpha(accent, 255)),
-                      floatArrayOf(0f, 0.75f, 1f)
+                      intArrayOf(withAlpha(accent2, 0), withAlpha(accent2, 200), withAlpha(accent, 255)),
+                      floatArrayOf(0f, 0.6f, 1f)
+                  )
+                  blobAShader = RadialGradient(
+                      0f, 0f, r * 0.5f,
+                      intArrayOf(withAlpha(accent, 120), withAlpha(accent, 0)),
+                      floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+                  )
+                  blobBShader = RadialGradient(
+                      0f, 0f, r * 0.5f,
+                      intArrayOf(withAlpha(accent2, 120), withAlpha(accent2, 0)),
+                      floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
                   )
               }
 
               private fun drawBars(canvas: Canvas, cx: Float, cy: Float, r: Float, count: Int, spacing: Float, maxH: Float, speed: Double, now: Long, wave: Boolean) {
                   val half = (count - 1) / 2f
-                  val barW = r * 0.07f
+                  val barW = r * 0.06f
                   for (i in 0 until count) {
                       var amp = abs(sin(now / speed + i * 0.8))
                       if (wave) amp *= (0.55 + 0.45 * abs(sin(now / 420.0 + i)))
                       val weight = 1f - abs(i - half) / (half + 1f) * 0.5f
-                      val bh = r * (0.07f + maxH * amp.toFloat() * weight)
+                      val bh = r * (0.06f + maxH * amp.toFloat() * weight)
                       val x = cx + (i - half) * spacing
                       rect.set(x - barW / 2f, cy - bh / 2f, x + barW / 2f, cy + bh / 2f)
                       canvas.drawRoundRect(rect, barW / 2f, barW / 2f, fillPaint)
@@ -1813,88 +1901,128 @@ jobs:
                   val r = minOf(w, h) / 2f
                   val m = if (followBus) OrbBus.mode else mode
                   val now = SystemClock.uptimeMillis()
+                  refreshTheme(now)
 
-                  val accent = when (m) {
-                      1 -> 0xFFFFB020.toInt()
-                      2 -> 0xFF8AB4FF.toInt()
-                      3 -> 0xFF35F0C0.toInt()
-                      else -> 0xFF2EE6A8.toInt()
-                  }
-                  val accent2 = when (m) {
-                      1 -> 0xFFFF6A00.toInt()
-                      2 -> 0xFF4F7CFF.toInt()
-                      3 -> 0xFF2D9CFF.toInt()
-                      else -> 0xFF0FA5A0.toInt()
-                  }
+                  val idx = if (m in 0..3) m else 0
+                  val accent = palette.a[idx]
+                  val accent2 = palette.b[idx]
                   ensureShaders(cx, cy, r, accent, accent2)
+
+                  val prog = if (followBus) OrbBus.progress else progress
+                  val target = if (followBus) OrbBus.level else level
+                  smooth += (target - smooth) * 0.25f
+                  val lv = smooth.coerceIn(0f, 1f)
+                  if (followBus) OrbBus.level = OrbBus.level * 0.92f else level = level * 0.92f
                   val breathe = ((sin(now / 900.0) + 1.0) / 2.0).toFloat()
 
-                  // soft halo
+                  // soft halo that swells with the voice
                   glowPaint.shader = glowShader
-                  glowPaint.alpha = (45 + 75 * breathe).toInt() + (if (m == 0) 0 else 25)
+                  glowPaint.alpha = (40f + 60f * breathe + 90f * lv + (if (m == 0) 0f else 25f)).toInt().coerceIn(0, 255)
                   canvas.drawCircle(cx, cy, r, glowPaint)
+
+                  // ring of ticks: a light tail runs round, and the ticks dance with the voice
+                  val ticks = 60
+                  val head = ((now % 5600L).toFloat() / 5600f) * ticks
+                  tickPaint.strokeWidth = r * 0.016f
+                  for (i in 0 until ticks) {
+                      val a = (i.toDouble() / ticks) * 2.0 * Math.PI - Math.PI / 2.0
+                      var d = abs(i - head)
+                      if (d > ticks / 2f) d = ticks - d
+                      val glow = (1f - d / 14f).coerceIn(0f, 1f)
+                      val wave = if (m == 1 || m == 3) (0.5f + 0.5f * sin(now / 170.0 + i * 0.55).toFloat()) else 0f
+                      val r1 = r * 0.865f
+                      val r2 = r1 + r * (0.02f + 0.045f * glow + 0.07f * lv * wave)
+                      val ca = cos(a).toFloat()
+                      val sa = sin(a).toFloat()
+                      tickPaint.color = withAlpha(if (glow > 0.3f) accent else accent2, (45f + 190f * glow + 90f * lv * wave).toInt())
+                      canvas.drawLine(cx + ca * r1, cy + sa * r1, cx + ca * r2, cy + sa * r2, tickPaint)
+                  }
 
                   // glass sphere
                   spherePaint.shader = sphereShader
-                  canvas.drawCircle(cx, cy, r * 0.80f, spherePaint)
+                  canvas.drawCircle(cx, cy, r * 0.70f, spherePaint)
+
+                  // two soft coloured lights drifting inside the glass
+                  val t = now / 2600.0
+                  blobPaint.shader = blobAShader
+                  canvas.save()
+                  canvas.translate(cx + cos(t).toFloat() * r * 0.16f, cy + sin(t * 1.3).toFloat() * r * 0.16f)
+                  canvas.drawCircle(0f, 0f, r * 0.5f, blobPaint)
+                  canvas.restore()
+                  blobPaint.shader = blobBShader
+                  canvas.save()
+                  canvas.translate(cx - cos(t * 0.8).toFloat() * r * 0.16f, cy - sin(t).toFloat() * r * 0.16f)
+                  canvas.drawCircle(0f, 0f, r * 0.5f, blobPaint)
+                  canvas.restore()
 
                   rimPaint.strokeWidth = r * 0.02f
-                  rimPaint.color = withAlpha(0xFFFFFFFF.toInt(), 48)
-                  canvas.drawCircle(cx, cy, r * 0.80f, rimPaint)
+                  rimPaint.color = withAlpha(0xFFFFFFFF.toInt(), 56)
+                  canvas.drawCircle(cx, cy, r * 0.70f, rimPaint)
 
                   // glass highlight
                   arcPaint.shader = null
-                  arcPaint.strokeWidth = r * 0.035f
-                  arcPaint.color = withAlpha(0xFFFFFFFF.toInt(), 110)
-                  rect.set(cx - r * 0.70f, cy - r * 0.70f, cx + r * 0.70f, cy + r * 0.70f)
-                  canvas.drawArc(rect, 205f, 55f, false, arcPaint)
+                  arcPaint.strokeWidth = r * 0.03f
+                  arcPaint.color = withAlpha(0xFFFFFFFF.toInt(), 120)
+                  rect.set(cx - r * 0.60f, cy - r * 0.60f, cx + r * 0.60f, cy + r * 0.60f)
+                  canvas.drawArc(rect, 205f, 50f, false, arcPaint)
 
-                  // rotating light ring
-                  val period = when (m) {
-                      1 -> 2600L
-                      2 -> 1100L
-                      3 -> 1800L
-                      else -> 5200L
+                  // ribbon ring, or the gold countdown ring while Morex waits for you
+                  val ringR = r * 0.78f
+                  rect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
+                  if (prog >= 0f) {
+                      arcPaint.shader = null
+                      arcPaint.strokeWidth = r * 0.06f
+                      arcPaint.color = withAlpha(0xFFFFFFFF.toInt(), 30)
+                      canvas.drawArc(rect, 0f, 360f, false, arcPaint)
+                      arcPaint.color = 0xFFFFD166.toInt()
+                      canvas.drawArc(rect, -90f, 360f * prog.coerceIn(0f, 1f), false, arcPaint)
+                  } else {
+                      val period = when (m) {
+                          1 -> 2600L
+                          2 -> 1100L
+                          3 -> 1800L
+                          else -> 5200L
+                      }
+                      val angle = (now % period).toFloat() / period.toFloat() * 360f
+                      arcPaint.strokeWidth = r * 0.06f
+                      arcPaint.shader = sweepShader
+                      canvas.save()
+                      canvas.rotate(angle, cx, cy)
+                      canvas.drawArc(rect, 0f, 270f, false, arcPaint)
+                      canvas.restore()
+                      arcPaint.shader = null
                   }
-                  val angle = (now % period).toFloat() / period.toFloat() * 360f
-                  arcPaint.strokeWidth = r * 0.075f
-                  arcPaint.shader = sweepShader
-                  rect.set(cx - r * 0.89f, cy - r * 0.89f, cx + r * 0.89f, cy + r * 0.89f)
-                  canvas.save()
-                  canvas.rotate(angle, cx, cy)
-                  canvas.drawArc(rect, 0f, 270f, false, arcPaint)
-                  canvas.restore()
-                  arcPaint.shader = null
 
                   // thin counter-rotating arc
-                  arcPaint.strokeWidth = r * 0.025f
-                  arcPaint.color = withAlpha(accent, 120)
-                  rect.set(cx - r * 0.64f, cy - r * 0.64f, cx + r * 0.64f, cy + r * 0.64f)
+                  val inner = r * 0.56f
+                  arcPaint.strokeWidth = r * 0.022f
+                  arcPaint.color = withAlpha(accent, 130)
+                  rect.set(cx - inner, cy - inner, cx + inner, cy + inner)
                   canvas.save()
-                  canvas.rotate(-angle * 1.6f, cx, cy)
-                  canvas.drawArc(rect, 0f, 110f, false, arcPaint)
+                  canvas.rotate(-((now % 4200L).toFloat() / 4200f) * 360f * 1.4f, cx, cy)
+                  canvas.drawArc(rect, 0f, 100f, false, arcPaint)
                   canvas.restore()
 
                   // centre
                   fillPaint.color = accent
                   when (m) {
-                      1 -> drawBars(canvas, cx, cy, r, 5, r * 0.15f, 0.34f, 170.0, now, false)
-                      3 -> drawBars(canvas, cx, cy, r, 7, r * 0.115f, 0.40f, 130.0, now, true)
+                      1 -> drawBars(canvas, cx, cy, r, 7, r * 0.10f, 0.20f + 0.40f * lv, 150.0, now, false)
+                      3 -> drawBars(canvas, cx, cy, r, 9, r * 0.082f, 0.36f, 130.0, now, true)
                       2 -> {
                           for (i in 0 until 3) {
                               val a = now / 380.0 + i * 2.094
-                              val x = cx + cos(a).toFloat() * r * 0.30f
-                              val y = cy + sin(a).toFloat() * r * 0.30f
+                              val x = cx + cos(a).toFloat() * r * 0.24f
+                              val y = cy + sin(a).toFloat() * r * 0.24f
                               fillPaint.alpha = (120 + 135 * ((sin(a * 2.0) + 1.0) / 2.0)).toInt()
-                              canvas.drawCircle(x, y, r * 0.065f, fillPaint)
+                              canvas.drawCircle(x, y, r * 0.055f, fillPaint)
                           }
                           fillPaint.alpha = 255
                       }
                       else -> {
-                          canvas.drawCircle(cx, cy, r * (0.10f + 0.03f * breathe), fillPaint)
-                          rimPaint.strokeWidth = r * 0.02f
-                          rimPaint.color = withAlpha(accent, (130 * (1f - breathe)).toInt())
-                          canvas.drawCircle(cx, cy, r * (0.17f + 0.12f * breathe), rimPaint)
+                          canvas.drawCircle(cx, cy, r * (0.085f + 0.03f * breathe), fillPaint)
+                          rimPaint.strokeWidth = r * 0.018f
+                          rimPaint.color = withAlpha(accent, (140 * (1f - breathe)).toInt())
+                          canvas.drawCircle(cx, cy, r * (0.15f + 0.11f * breathe), rimPaint)
                       }
                   }
 
@@ -2619,7 +2747,7 @@ jobs:
                   return CmdResult(
                       "I can call and message your contacts, read and reply to WhatsApp or SMS notifications, announce who is calling, " +
                           "respond when you clap, open apps, set alarms and timers, give directions, take notes, answer offline info about you, " +
-                          "turn the flashlight on and off, change the volume, tell you your exact location, give directions from where you are, scroll the screen up or down, give you the weather, convert units and money, set reminders, read your missed calls, change my voice between man, woman, old man, small boy, girl and robot, tell you the time and battery, describe what the camera sees, look at your screen and teach you, take screenshots, do sums, and keep to-do and shopping lists."
+                          "turn the flashlight on and off, change the volume, tell you your exact location, give directions from where you are, scroll the screen up or down, give you the weather, convert units and money, set reminders, read your missed calls, change my voice between man, woman, old man, small boy, girl and robot, listen quietly when you say give me five minutes, double-check my answers when you ask, tell you the time and battery, describe what the camera sees, look at your screen and teach you, take screenshots, do sums, and keep to-do and shopping lists."
                   )
               }
 
@@ -2986,7 +3114,7 @@ jobs:
               private var safetyFlow = false
               private var pendingScreenAct = ""
               private var pendingScreenQ = ""
-              private var stage = 0   // 0 = normal, 1 = waiting for yes/no, 2 = waiting for the reply text
+              private var stage = 0   // 0 = normal, 1 = waiting for yes/no, 2 = waiting for the reply text, 5 = asking how many minutes
 
               private val handler = Handler(Looper.getMainLooper())
 
@@ -3052,7 +3180,7 @@ jobs:
                           handler.postDelayed({ finishQuiet() }, 5000L)
                       }
                       "end", "answer" -> {
-                          handler.postDelayed({ finishQuiet() }, 400L)
+                          finishSoon()
                       }
                       else -> {
                       }
@@ -3078,8 +3206,12 @@ jobs:
                       gravity = Gravity.CENTER
                       setBackgroundColor(0x88000000.toInt())
                       setOnClickListener {
-                          MorexVoiceEngine.stop()
-                          finishQuiet()
+                          if (waiting) {
+                              endWait(true, false)
+                          } else {
+                              MorexVoiceEngine.stop()
+                              finishQuiet()
+                          }
                       }
                   }
 
@@ -3149,11 +3281,10 @@ jobs:
                   }
               }
 
-              private fun startListening() {
+              private fun startListening(silent: Boolean = false) {
                   if (finished) return
                   orbView.mode = 1
-                  MorexExtras.buzz(this)
-                  Typewriter.type(label, "Listening...")
+                  if (!silent) Typewriter.type(label, "Listening...")
 
                   if (!SpeechRecognizer.isRecognitionAvailable(this)) {
                       sayAndFinish("Speech recognition is not available on this phone.")
@@ -3163,13 +3294,33 @@ jobs:
                   recognizer?.destroy()
                   val r = SpeechRecognizer.createSpeechRecognizer(this)
                   recognizer = r
+                  val gen = ++listenGen
                   r.setRecognitionListener(object : RecognitionListener {
-                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onReadyForSpeech(params: Bundle?) {
+                          if (gen == listenGen && !silent && !waiting) MorexExtras.buzz(this@VoiceActivity)
+                      }
                       override fun onBeginningOfSpeech() {}
-                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onRmsChanged(rmsdB: Float) {
+                          val lv = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                          if (lv > orbView.level) orbView.level = lv
+                      }
                       override fun onBufferReceived(buffer: ByteArray?) {}
                       override fun onEndOfSpeech() {}
                       override fun onError(error: Int) {
+                          if (gen != listenGen || finished) return
+                          val langError = error == 12 || error == 13
+                          if (waiting && !langError) {
+                              waitListenError(error)
+                              return
+                          }
+                          if (stage == 5 && !langError) {
+                              askMinutesAgain()
+                              return
+                          }
+                          if (stage == 0 && held.isNotEmpty() && !langError) {
+                              flushHeld()
+                              return
+                          }
                           if (error == 12 || error == 13) {
                               getSharedPreferences("morex_settings", MODE_PRIVATE).edit().putString("recog_lang", "en-US").apply()
                               sayAndFinish("That language is not available for listening on this phone, so I switched back to English.")
@@ -3190,7 +3341,16 @@ jobs:
                           }
                       }
                       override fun onResults(results: Bundle?) {
+                          if (gen != listenGen || finished) return
                           val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          if (waiting) {
+                              onWaitResult(text)
+                              return
+                          }
+                          if (stage == 5) {
+                              handleMinutes(text)
+                              return
+                          }
                           if (stage == 1) {
                               handleYesNo(text)
                               return
@@ -3208,16 +3368,25 @@ jobs:
                               return
                           }
                           if (text.isBlank()) {
-                              sayAndFinish("Sorry, I did not catch that.")
-                          } else if (!handleLocalCommand(text)) {
-                              ask(text)
+                              if (held.isNotEmpty()) flushHeld() else sayAndFinish("Sorry, I did not catch that.")
+                          } else {
+                              onHeard(text)
                           }
                       }
                       override fun onPartialResults(partialResults: Bundle?) {
+                          if (gen != listenGen) return
                           val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                           if (!p.isNullOrBlank() && !finished) {
+                              holdRunnable?.let { handler.removeCallbacks(it) }
                               Typewriter.cancel(label)
-                              label.setText(p)
+                              if (waiting) {
+                                  waitPartial = p
+                                  label.setText(waitDisplay(p))
+                              } else if (held.isNotEmpty() && stage == 0) {
+                                  label.setText(held.toString() + " " + p)
+                              } else {
+                                  label.setText(p)
+                              }
                           }
                       }
                       override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -3228,6 +3397,8 @@ jobs:
                       putExtra(RecognizerIntent.EXTRA_LANGUAGE, getSharedPreferences("morex_settings", MODE_PRIVATE).getString("recog_lang", "en-US") ?: "en-US")
                       putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
                       putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
                   }
                   r.startListening(i)
               }
@@ -3241,6 +3412,13 @@ jobs:
                       history.clear()
                       lastFullAnswer = ""
                       sayAndFinish("Okay, I have cleared our conversation.")
+                      return true
+                  }
+
+                  if (history.isNotEmpty() &&
+                      Regex("^((that is|that's|thats|this is|it is|it's) (wrong|not right|incorrect|not correct|a mistake)|(you are|you're) (wrong|mistaken)|no that's (wrong|not right|not what i (asked|said|meant))|correct yourself|fix (that|your answer)|try again|check again|think again|are you sure)$").containsMatchIn(t)
+                  ) {
+                      ask("Your last answer may have a mistake. Think again carefully, correct anything that was wrong, and tell me what you changed. If it was already right, say so.", null, true)
                       return true
                   }
 
@@ -3983,6 +4161,13 @@ jobs:
 
               private fun handleAnswer(rawAnswer: String?, note: String, vision: Boolean, full: Boolean, asked: String) {
                   if (finished) return
+                  if (rawAnswer == null && !vision && !retriedOnce && asked.isNotBlank()) {
+                      retriedOnce = true
+                      orbView.mode = 2
+                      Typewriter.type(label, "That did not work. Let me try again...")
+                      handler.postDelayed({ if (!finished) ask(asked, null, full) }, 2500L)
+                      return
+                  }
                   if (rawAnswer == null) {
                       orbView.mode = 3
                       val msg = if (note.isNotBlank()) "Server unavailable ($note)." else "Server unavailable."
@@ -4014,9 +4199,31 @@ jobs:
                   val hint = if (sp.getBoolean("more_hint", true)) " If you need more, open the Morex app." else ""
                   val body = if (short && !full) summarize(answer) else cleanForSpeech(answer).take(3300)
 
+                  val shownPrefix = asked.trim() + "\n\n"
+                  val voiceLang = MorexVoiceEngine.languageTag(langCode)
+                  if (!vision && sp.getBoolean("self_check", false) && answer.length >= 12) {
+                      orbView.mode = 2
+                      Typewriter.type(label, "Checking my answer...", shownPrefix)
+                      checkAnswer(asked, answer) { fix ->
+                          orbView.mode = 3
+                          if (fix == null) {
+                              Typewriter.type(label, body, shownPrefix, speechMs(body))
+                              MorexVoiceEngine.speak(this, body + hint, "answer", lang = voiceLang)
+                          } else {
+                              val fixedBody = cleanForSpeech(fix).take(3300)
+                              if (history.isNotEmpty()) history[history.size - 1] = Pair("assistant", fix.take(700))
+                              lastFullAnswer = fix
+                              HistoryStore.add(this, "voice", asked, "Correction: " + fix)
+                              val spoken = "Wait, I made a mistake. Let me correct myself. " + fixedBody
+                              Typewriter.type(label, spoken, shownPrefix, speechMs(spoken))
+                              MorexVoiceEngine.speak(this, spoken, "answer", lang = voiceLang)
+                          }
+                      }
+                      return
+                  }
                   orbView.mode = 3
-                  Typewriter.type(label, body, asked.trim() + "\n\n")
-                  MorexVoiceEngine.speak(this, if (vision) body else body + hint, "answer", lang = MorexVoiceEngine.languageTag(langCode))
+                  Typewriter.type(label, body, shownPrefix, speechMs(body))
+                  MorexVoiceEngine.speak(this, if (vision) body else body + hint, "answer", lang = voiceLang)
               }
 
               private fun cleanForSpeech(raw: String): String {
@@ -4046,6 +4253,356 @@ jobs:
                   finish()
               }
 
+              // ---- v4.5: patience, timed listening window, self-checking ----
+              private val held = StringBuilder()
+              private var holdRunnable: Runnable? = null
+              private var listenGen = 0
+              private var waiting = false
+              private var waitEndAt = 0L
+              private var waitTotalMs = 0L
+              private val waitText = StringBuilder()
+              private var waitPartial = ""
+              private var waitErrors = 0
+              private var minutesRetried = false
+              private var beepMuted = false
+              private var tickRunnable: Runnable? = null
+              private var retriedOnce = false
+
+              private val minuteWords = mapOf(
+                  "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "seven" to 7,
+                  "eight" to 8, "nine" to 9, "ten" to 10, "fifteen" to 15, "twenty" to 20, "thirty" to 30
+              )
+              private val waitNumbered = Regex(
+                  "(?:give me|wait|hold on|listen|keep listening|just listen|stay quiet|be quiet|let me talk|let me speak|let me think|i need)" +
+                      "(?: for| to me for| to me| about)? (\\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|a) ?(?:minutes?|mins?)\\b"
+              )
+              private val waitAsk = Regex(
+                  "^(?:please )?(?:okay |ok |alright |hey )?(?:give me (?:some |a few |more |a little )?(?:time|minutes|moment|a moment|a while|more time|more minutes)" +
+                      "|wait for (?:me|a while|some time)|wait a while|hold on|hold on a (?:minute|moment|second)|let me talk|let me speak" +
+                      "|listen to me for a while|listen for a while|just listen|keep listening|stay quiet(?: for a while)?)" +
+                      "(?: so (?:we|i) can (?:talk|speak|think)(?: well| properly)?)?(?: please)?$"
+              )
+              private val waitTail = Regex(
+                  "(?:^|\\s)(?:okay |ok |alright |so )?(?:i am done|i'm done|im done|that is all|that's all|thats all|that is it|that's it|i have finished|i finished|i am finished|go ahead|you can answer(?: now)?|answer me(?: now)?|answer now|finished)$"
+              )
+              private val waitCancel = Regex("^(?:cancel|cancel that|never mind|nevermind|forget it|stop listening|stop)$")
+
+              private fun norm(s: String): String = s.lowercase(Locale.US).trim().trimEnd('.', '?', '!', ',').trim()
+
+              private fun holdMillis(): Long {
+                  return when (getSharedPreferences("morex_settings", MODE_PRIVATE).getString("patience", "normal")) {
+                      "quick" -> 0L
+                      "patient" -> 2800L
+                      else -> 1400L
+                  }
+              }
+
+              // 1..30 = that many minutes, 0 = ask how many, null = not a request to wait
+              private fun waitRequest(t: String): Int? {
+                  val m = waitNumbered.find(t)
+                  if (m != null) {
+                      val raw = m.groupValues[1]
+                      val n = if (raw == "a") 1 else (raw.toIntOrNull() ?: minuteWords[raw] ?: 0)
+                      return if (n <= 0) 0 else Math.min(n, 30)
+                  }
+                  if (waitAsk.containsMatchIn(t)) return 0
+                  return null
+              }
+
+              // Silences the little start sound of the speech recogniser while Morex keeps listening again and again.
+              private fun setBeepMuted(on: Boolean) {
+                  if (on == beepMuted) return
+                  try {
+                      val am = getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
+                      am.adjustStreamVolume(
+                          android.media.AudioManager.STREAM_MUSIC,
+                          if (on) android.media.AudioManager.ADJUST_MUTE else android.media.AudioManager.ADJUST_UNMUTE,
+                          0
+                      )
+                      beepMuted = on
+                  } catch (_: Exception) {
+                  }
+              }
+
+              // A sentence was heard. Wait a moment in case you are not finished, then answer everything together.
+              private fun onHeard(text: String) {
+                  if (held.isNotEmpty()) held.append(' ')
+                  held.append(text.trim())
+                  val combined = held.toString()
+                  Typewriter.cancel(label)
+                  val ms = holdMillis()
+                  if (ms <= 0L || waitRequest(norm(combined)) != null) {
+                      flushHeld()
+                      return
+                  }
+                  label.setText(combined + " \u2026")
+                  setBeepMuted(true)
+                  holdRunnable?.let { handler.removeCallbacks(it) }
+                  val r = Runnable { flushHeld() }
+                  holdRunnable = r
+                  handler.postDelayed(r, ms)
+                  startListening(silent = true)
+              }
+
+              private fun flushHeld() {
+                  holdRunnable?.let { handler.removeCallbacks(it) }
+                  holdRunnable = null
+                  listenGen++
+                  try { recognizer?.cancel() } catch (_: Exception) {}
+                  setBeepMuted(false)
+                  val q = held.toString().trim()
+                  held.setLength(0)
+                  if (finished) return
+                  if (q.isBlank()) {
+                      sayAndFinish("Sorry, I did not catch that.")
+                      return
+                  }
+                  val mins = waitRequest(norm(q))
+                  if (mins != null) {
+                      startWaitFlow(mins)
+                      return
+                  }
+                  if (!handleLocalCommand(q)) ask(q)
+              }
+
+              private fun startWaitFlow(mins: Int) {
+                  if (mins <= 0) {
+                      stage = 5
+                      minutesRetried = false
+                      orbView.mode = 3
+                      Typewriter.type(label, "How many minutes should I wait?")
+                      MorexVoiceEngine.speakThen(this, "Okay, I will give you time. How many minutes should I wait?", "minutes", TextToSpeech.QUEUE_FLUSH) {
+                          startListening()
+                      }
+                      return
+                  }
+                  beginWait(mins)
+              }
+
+              private fun beginWait(mins: Int) {
+                  stage = 0
+                  val say = "Okay, I will listen for " + (if (mins == 1) "1 minute" else "$mins minutes") +
+                      ". Say I am done when you finish, or I will answer when the time is up."
+                  orbView.mode = 3
+                  Typewriter.type(label, say)
+                  MorexVoiceEngine.speakThen(this, say, "waitstart", TextToSpeech.QUEUE_FLUSH) { enterWait(mins) }
+              }
+
+              private fun enterWait(mins: Int) {
+                  if (finished) return
+                  waiting = true
+                  waitText.setLength(0)
+                  waitPartial = ""
+                  waitErrors = 0
+                  waitTotalMs = mins * 60000L
+                  waitEndAt = System.currentTimeMillis() + waitTotalMs
+                  window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setBeepMuted(true)
+                  orbView.mode = 1
+                  startTick()
+                  startListening(silent = true)
+              }
+
+              private fun startTick() {
+                  val r = object : Runnable {
+                      override fun run() {
+                          if (finished || !waiting) return
+                          val left = waitEndAt - System.currentTimeMillis()
+                          if (left <= 0L) {
+                              endWait(true, false)
+                              return
+                          }
+                          orbView.progress = (left.toFloat() / waitTotalMs.toFloat()).coerceIn(0f, 1f)
+                          if (waitPartial.isEmpty()) showWait("")
+                          handler.postDelayed(this, 500L)
+                      }
+                  }
+                  tickRunnable = r
+                  r.run()
+              }
+
+              private fun waitDisplay(partial: String): String {
+                  val left = Math.max(0L, waitEndAt - System.currentTimeMillis())
+                  val secs = (left + 999L) / 1000L
+                  val clock = (secs / 60L).toString() + ":" + (if (secs % 60L < 10L) "0" else "") + (secs % 60L).toString()
+                  val body = (waitText.toString() + " " + partial).trim().takeLast(600)
+                  return "Listening  " + clock + "\n\n" + (if (body.isEmpty()) "Say what you want. Say I am done when you finish. Tap the screen to answer now." else body)
+              }
+
+              private fun showWait(partial: String) {
+                  Typewriter.cancel(label)
+                  label.setText(waitDisplay(partial))
+              }
+
+              private fun onWaitResult(text: String) {
+                  waitErrors = 0
+                  waitPartial = ""
+                  val t = norm(text)
+                  if (t.isNotEmpty()) {
+                      if (waitCancel.containsMatchIn(t)) {
+                          endWait(false, true)
+                          return
+                      }
+                      val tail = waitTail.find(t)
+                      if (tail != null) {
+                          val rest = t.substring(0, tail.range.first).trim()
+                          if (rest.isNotEmpty()) {
+                              if (waitText.isNotEmpty()) waitText.append(' ')
+                              waitText.append(rest)
+                          }
+                          endWait(true, false)
+                          return
+                      }
+                      if (waitText.isNotEmpty()) waitText.append(' ')
+                      waitText.append(text.trim())
+                  }
+                  showWait("")
+                  handler.postDelayed({ if (waiting && !finished) startListening(silent = true) }, 120L)
+              }
+
+              private fun endWait(answer: Boolean, cancelled: Boolean) {
+                  if (!waiting) return
+                  waiting = false
+                  listenGen++
+                  tickRunnable?.let { handler.removeCallbacks(it) }
+                  tickRunnable = null
+                  try { recognizer?.cancel() } catch (_: Exception) {}
+                  setBeepMuted(false)
+                  window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  orbView.progress = -1f
+                  MorexExtras.buzz(this)
+                  if (waitPartial.isNotBlank()) {
+                      if (waitText.isNotEmpty()) waitText.append(' ')
+                      waitText.append(waitPartial.trim())
+                  }
+                  waitPartial = ""
+                  val q = waitText.toString().trim()
+                  waitText.setLength(0)
+                  if (cancelled || !answer) {
+                      sayAndFinish("Okay, I stopped listening.")
+                      return
+                  }
+                  if (q.isEmpty()) {
+                      sayAndFinish("The time is up, and I did not hear anything.")
+                      return
+                  }
+                  ask(q, null, true)
+              }
+
+              private fun waitListenError(error: Int) {
+                  if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                      endWait(true, false)
+                      return
+                  }
+                  if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                      waitErrors++
+                      if (waitErrors > 25) {
+                          endWait(true, false)
+                          return
+                      }
+                  }
+                  val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 800L else 200L
+                  handler.postDelayed({ if (waiting && !finished) startListening(silent = true) }, delay)
+              }
+
+              private fun parseMinutes(t: String): Int? {
+                  val d = Regex("(\\d{1,2})").find(t)?.groupValues?.get(1)?.toIntOrNull()
+                  if (d != null && d > 0) return Math.min(d, 30)
+                  for ((w, v) in minuteWords) {
+                      if (Regex("\\b" + w + "\\b").containsMatchIn(t)) return v
+                  }
+                  if (Regex("\\ba minute\\b|\\bone minute\\b").containsMatchIn(t)) return 1
+                  if (t.contains("couple")) return 2
+                  if (t.contains("few")) return 3
+                  return null
+              }
+
+              private fun handleMinutes(text: String) {
+                  val t = norm(text)
+                  if (Regex("^(?:cancel|never mind|nevermind|forget it|no|stop)$").containsMatchIn(t)) {
+                      stage = 0
+                      sayAndFinish("Okay.")
+                      return
+                  }
+                  val n = parseMinutes(t)
+                  if (n == null) {
+                      askMinutesAgain()
+                      return
+                  }
+                  stage = 0
+                  beginWait(n)
+              }
+
+              private fun askMinutesAgain() {
+                  if (minutesRetried) {
+                      stage = 0
+                      sayAndFinish("Okay, never mind.")
+                      return
+                  }
+                  minutesRetried = true
+                  orbView.mode = 3
+                  Typewriter.type(label, "How many minutes? Say a number, like five.")
+                  MorexVoiceEngine.speakThen(this, "Sorry, how many minutes? Say a number, like five.", "minutes", TextToSpeech.QUEUE_FLUSH) {
+                      startListening()
+                  }
+              }
+
+              // Closes the screen after the voice finished, but only once the text has finished typing too.
+              private fun finishSoon() {
+                  handler.postDelayed(object : Runnable {
+                      override fun run() {
+                          if (finished) return
+                          if (Typewriter.isTyping(label)) {
+                              handler.postDelayed(this, 250L)
+                          } else {
+                              handler.postDelayed({ finishQuiet() }, 900L)
+                          }
+                      }
+                  }, 400L)
+              }
+
+              private fun speechMs(text: String): Long = Math.min(60000L, Math.max(1500L, text.length * 68L))
+
+              // Asks the server to look at its own answer again. fix = null means "no mistake found" (or the check failed).
+              private fun checkAnswer(asked: String, answer: String, onResult: (String?) -> Unit) {
+                  Thread {
+                      var fix: String? = null
+                      try {
+                          val messages = JSONArray()
+                          messages.put(JSONObject().put("role", "user").put("content", asked))
+                          messages.put(JSONObject().put("role", "assistant").put("content", answer.take(1500)))
+                          messages.put(
+                              JSONObject().put("role", "user").put(
+                                  "content",
+                                  "Check your answer above carefully for mistakes. If it is fully correct, reply with only the tag [OK]. " +
+                                      "If anything is wrong, reply with the tag [FIX] followed by the corrected full answer, written so it reads well aloud with no markdown symbols."
+                              )
+                          )
+                          val body = JSONObject().put("messages", messages).put("language", "English")
+                          val conn = URL(chatUrl).openConnection() as HttpURLConnection
+                          conn.requestMethod = "POST"
+                          conn.connectTimeout = 15000
+                          conn.readTimeout = 20000
+                          conn.doOutput = true
+                          conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                          conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                          if (conn.responseCode in 200..299) {
+                              val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                              val reply = JSONObject(text).optString("answer", "")
+                              val m = Regex("\\[(OK|FIX)]", RegexOption.IGNORE_CASE).find(reply.take(40))
+                              if (m != null && m.groupValues[1].uppercase(Locale.US) == "FIX") {
+                                  val rest = reply.substring(m.range.last + 1).trim()
+                                  if (rest.length >= 5) fix = rest
+                              }
+                          }
+                          conn.disconnect()
+                      } catch (_: Exception) {
+                      }
+                      val result = fix
+                      runOnUiThread { if (!finished) onResult(result) }
+                  }.start()
+              }
+
               private fun pingHub(action: String) {
                   val i = Intent(this, HubKeepAliveService::class.java).setAction(action)
                   try { ContextCompat.startForegroundService(this, i) } catch (_: Exception) {}
@@ -4065,6 +4622,8 @@ jobs:
                   finished = true
                   if (replyFlow) IncomingMessageStore.busyUntil = 0L
                   handler.removeCallbacksAndMessages(null)
+                  waiting = false
+                  setBeepMuted(false)
                   MorexVoiceEngine.setListener(null)
                   try { recognizer?.destroy() } catch (_: Exception) {}
                   try { photoFile?.delete() } catch (_: Exception) {}
@@ -4127,6 +4686,7 @@ jobs:
               cancel: function () {
                 utterances = {};
                 synth.speaking = false;
+                speakingOff();
                 try { N().stopSpeaking(); } catch (e) {}
               },
               pause: function () {},
@@ -4230,6 +4790,224 @@ jobs:
             define("SpeechRecognition", NativeRecognition);
             define("webkitSpeechRecognition", NativeRecognition);
           })();
+
+          // ---- MOOREX page effects (v4.5): typing effect for chat text, and a mouth fallback ----
+          (function () {
+            if (window.__morexPageFx) return;
+            window.__morexPageFx = true;
+
+            var loadedAt = Date.now();
+            var typedNodes = typeof WeakSet === "function" ? new WeakSet() : null;
+            var seenTexts = {};
+
+            function typingSpeed() {
+              try {
+                if (window.MorexNative && typeof window.MorexNative.typewriterSpeed === "function") {
+                  return String(window.MorexNative.typewriterSpeed());
+                }
+              } catch (e) {}
+              return "normal";
+            }
+
+            function typingOn() {
+              try {
+                if (window.MorexNative && typeof window.MorexNative.typewriterEnabled === "function") {
+                  return !!window.MorexNative.typewriterEnabled();
+                }
+              } catch (e) {}
+              return true;
+            }
+
+            function skipParent(p) {
+              if (!p || !p.nodeName) return true;
+              var tag = p.nodeName.toLowerCase();
+              if (tag === "script" || tag === "style" || tag === "textarea" || tag === "button" || tag === "input" || tag === "select" || tag === "option") return true;
+              try { if (p.closest && p.closest("#morex-orb-user")) return true; } catch (e) {}
+              return false;
+            }
+
+            function textNodesOf(root) {
+              var out = [];
+              var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+              var n;
+              while ((n = walker.nextNode())) {
+                if (n.nodeValue && n.nodeValue.replace(/\s+/g, "").length && !skipParent(n.parentNode)) out.push(n);
+              }
+              return out;
+            }
+
+            function findScroller(node) {
+              var el = node && node.parentNode;
+              while (el && el !== document.body && el.nodeType === 1) {
+                var oy = "";
+                try { oy = getComputedStyle(el).overflowY; } catch (e) {}
+                if ((oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 2) return el;
+                el = el.parentNode;
+              }
+              return document.scrollingElement || document.documentElement;
+            }
+
+            function nearBottom(sc) {
+              return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
+            }
+
+            function markSeen(nodes) {
+              for (var i = 0; i < nodes.length; i++) seenTexts[nodes[i].nodeValue] = true;
+            }
+
+            function typeNodes(nodes) {
+              var items = [];
+              var total = 0;
+              for (var i = 0; i < nodes.length; i++) {
+                var node = nodes[i];
+                if (typedNodes && typedNodes.has(node)) continue;
+                if (typedNodes) typedNodes.add(node);
+                var full = node.nodeValue;
+                if (seenTexts[full]) continue;
+                seenTexts[full] = true;
+                var chars = Array.from(full);
+                items.push({ node: node, chars: chars, done: 0 });
+                total += chars.length;
+              }
+              if (!items.length || total < 4 || total > 4000) return;
+
+              var scroller = findScroller(items[0].node);
+              var stick = nearBottom(scroller);
+              for (var k = 0; k < items.length; k++) items[k].node.nodeValue = "";
+
+              var sp = typingSpeed();
+              var tickMs = sp === "slow" ? 55 : (sp === "fast" ? 16 : 30);
+              var maxMs = sp === "slow" ? 30000 : (sp === "fast" ? 6000 : 15000);
+              var perTick = Math.max(1, Math.ceil(total / Math.max(1, Math.floor(maxMs / tickMs))));
+              var idx = 0;
+              var timer = setInterval(function () {
+                var budget = perTick;
+                while (budget > 0 && idx < items.length) {
+                  var it = items[idx];
+                  if (!it.node.isConnected) { idx++; continue; }
+                  var take = Math.min(budget, it.chars.length - it.done);
+                  it.done += take;
+                  budget -= take;
+                  it.node.nodeValue = it.chars.slice(0, it.done).join("");
+                  if (it.done >= it.chars.length) idx++;
+                }
+                if (stick) scroller.scrollTop = scroller.scrollHeight;
+                if (idx >= items.length) clearInterval(timer);
+              }, tickMs);
+            }
+
+            function watch(container) {
+              if (!container) return;
+              var mo = new MutationObserver(function (records) {
+                var added = [];
+                for (var r = 0; r < records.length; r++) {
+                  var list = records[r].addedNodes;
+                  for (var a = 0; a < list.length; a++) added.push(list[a]);
+                }
+                var nodes = [];
+                var elements = 0;
+                for (var i = 0; i < added.length; i++) {
+                  var n = added[i];
+                  if (n.nodeType === 3) {
+                    if (n.nodeValue && n.nodeValue.replace(/\s+/g, "").length && !skipParent(n.parentNode)) nodes.push(n);
+                  } else if (n.nodeType === 1) {
+                    elements++;
+                    var inner = textNodesOf(n);
+                    for (var j = 0; j < inner.length; j++) nodes.push(inner[j]);
+                  }
+                }
+                if (!nodes.length) return;
+                // Page just opened, or a whole saved conversation was drawn at once: show it instantly.
+                if (Date.now() - loadedAt < 2500 || elements > 3 || !typingOn()) {
+                  markSeen(nodes);
+                  return;
+                }
+                typeNodes(nodes);
+              });
+              mo.observe(container, { childList: true, subtree: true });
+            }
+
+            // ---- mouth: only used when the page itself is not already moving the lip ----
+            var boundaryAt = 0;
+            var speakingNow = false;
+            var mouthStop = null;
+
+            document.addEventListener("morex-speech-boundary", function () { boundaryAt = Date.now(); });
+
+            function lipEl() { return document.getElementById("morex-lower-lip"); }
+
+            function startMouth() {
+              var el = lipEl();
+              if (!el || mouthStop) return;
+              var base = parseFloat(el.style.top);
+              if (isNaN(base)) return;
+              var open = 0;
+              var target = 0;
+              var nextFlip = 0;
+              var running = true;
+              mouthStop = function () {
+                running = false;
+                el.style.top = base + "%";
+                mouthStop = null;
+              };
+              function frame(now) {
+                if (!running) return;
+                if (now > nextFlip) {
+                  target = Math.random() < 0.25 ? 0.08 : 0.45 + Math.random() * 0.55;
+                  nextFlip = now + 100 + Math.random() * 110;
+                }
+                if (Date.now() - boundaryAt < 110) target = 0.75 + Math.random() * 0.25;
+                open += (target - open) * 0.4;
+                el.style.top = (base + open * 2.4) + "%";
+                requestAnimationFrame(frame);
+              }
+              requestAnimationFrame(frame);
+            }
+
+            function pageAlreadyAnimates(done) {
+              var el = lipEl();
+              if (!el) { done(true); return; }
+              var samples = [];
+              var tries = 0;
+              var t = setInterval(function () {
+                var r = el.getBoundingClientRect();
+                samples.push(Math.round(r.top * 10) + "|" + getComputedStyle(el).transform + "|" + el.style.top);
+                tries++;
+                if (tries >= 4 || !speakingNow) {
+                  clearInterval(t);
+                  var moved = false;
+                  for (var i = 1; i < samples.length; i++) if (samples[i] !== samples[0]) moved = true;
+                  done(moved);
+                }
+              }, 200);
+            }
+
+            document.addEventListener("morex-speaking", function (e) {
+              var on = !!(e && e.detail && e.detail.speaking);
+              speakingNow = on;
+              if (!on) {
+                if (mouthStop) mouthStop();
+                return;
+              }
+              setTimeout(function () {
+                if (!speakingNow || mouthStop) return;
+                pageAlreadyAnimates(function (moved) {
+                  if (!moved && speakingNow) startMouth();
+                });
+              }, 500);
+            });
+
+            function init() {
+              watch(document.getElementById("morex-chat-messages"));
+              watch(document.getElementById("morex-orb-captions"));
+            }
+            if (document.readyState === "loading") {
+              document.addEventListener("DOMContentLoaded", init);
+            } else {
+              init();
+            }
+          })();
+
           EOF
 
           cat > app/src/main/java/com/olamoore/morex/HubBridge.kt <<'EOF'
@@ -4282,9 +5060,23 @@ jobs:
                       if (utteranceId != null) js("ttsError(" + quote(utteranceId) + ")")
                   }
 
+                  override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                      if (utteranceId != null) js("ttsDone(" + quote(utteranceId) + ")")
+                  }
+
                   override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
                       if (utteranceId != null) js("ttsBoundary(" + quote(utteranceId) + "," + start + ")")
                   }
+              }
+
+              @JavascriptInterface
+              fun typewriterSpeed(): String {
+                  return activity.getSharedPreferences("morex_settings", android.content.Context.MODE_PRIVATE).getString("typing_speed", "normal") ?: "normal"
+              }
+
+              @JavascriptInterface
+              fun typewriterEnabled(): Boolean {
+                  return activity.getSharedPreferences("morex_settings", android.content.Context.MODE_PRIVATE).getBoolean("typewriter", true)
               }
 
               fun attachSpeechEvents() {
@@ -4369,6 +5161,8 @@ jobs:
                           val useLang = if (savedLang != "en-US") savedLang else (if (lang.isBlank()) "en-US" else lang)
                           intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, useLang)
                           intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                          intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                          intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
                           intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.packageName)
                           listening = true
                           recognizer?.startListening(intent)
@@ -5663,8 +6457,17 @@ jobs:
                   }
 
                   toggle("Type out what I say and Morex answers", "typewriter", true)
+                  choice("Typing speed", listOf("Slow", "Normal", "Fast"), listOf("slow", "normal", "fast"), "typing_speed", "normal")
+                  toggle("Double-check answers and correct mistakes (slower)", "self_check", false)
                   toggle("Buzz when Morex starts listening", "haptics", true)
                   editBox("What should Morex call you? (for example Ola)", "user_name", "")
+
+                  section("Listening")
+                  choice("How long Morex waits for you to finish", listOf("Quick (answers at once)", "Normal (about 1.5 seconds)", "Patient (about 3 seconds)"), listOf("quick", "normal", "patient"), "patience", "normal")
+                  note("Say: give me 5 minutes, or: wait for a while. Morex listens quietly with a countdown, and answers everything together when the time is up or when you say I am done.")
+
+                  section("Orb style")
+                  choice("Orb colours", listOf("Aurora (new)", "Classic green", "Royal gold", "Ice", "Sunset"), listOf("aurora", "classic", "royal", "ice", "sunset"), "orb_theme", "aurora")
 
                   section("Language")
                   note("Morex listens for the language you pick here. If you turn on the second switch, Morex answers in the language you speak, for example Pidgin, Yoruba, Hausa, Igbo or French.")
@@ -5791,13 +6594,27 @@ jobs:
               }
 
               private fun section(t: String) {
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.gravity = android.view.Gravity.CENTER_VERTICAL
+                  row.setPadding(0, dp(28), 0, dp(8))
+                  val bar = View(this)
+                  val barBg = android.graphics.drawable.GradientDrawable(
+                      android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                      intArrayOf(0xFF2EE6A8.toInt(), 0xFF7C4DFF.toInt())
+                  )
+                  barBg.cornerRadius = dp(2).toFloat()
+                  bar.background = barBg
+                  row.addView(bar, LinearLayout.LayoutParams(dp(4), dp(18)))
                   val tv = TextView(this)
                   tv.text = t.uppercase(Locale.US)
                   tv.textSize = 13f
-                  tv.setTextColor(0xFF2EE6A8.toInt())
+                  tv.letterSpacing = 0.12f
+                  tv.setTextColor(0xFFBFD4FF.toInt())
                   tv.setTypeface(tv.typeface, Typeface.BOLD)
-                  tv.setPadding(0, dp(26), 0, dp(6))
-                  col.addView(tv)
+                  tv.setPadding(dp(10), 0, 0, 0)
+                  row.addView(tv)
+                  col.addView(row)
               }
 
               private fun toggle(text: String, key: String, def: Boolean) {
@@ -5806,11 +6623,18 @@ jobs:
                   sw.setTextColor(Color.WHITE)
                   sw.textSize = 16f
                   sw.isChecked = prefs.getBoolean(key, def)
-                  sw.setPadding(0, dp(10), 0, dp(10))
+                  sw.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  val bg = android.graphics.drawable.GradientDrawable()
+                  bg.setColor(0xFF0C1630.toInt())
+                  bg.cornerRadius = dp(14).toFloat()
+                  bg.setStroke(dp(1), 0xFF1D2B4D.toInt())
+                  sw.background = bg
                   sw.setOnCheckedChangeListener { _, checked ->
                       prefs.edit().putBoolean(key, checked).apply()
                   }
-                  col.addView(sw)
+                  val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  lp.setMargins(0, 0, 0, dp(8))
+                  col.addView(sw, lp)
               }
 
               private fun slider(text: String, key: String, min: Float, def: Float = 1.0f) {
@@ -5883,8 +6707,17 @@ jobs:
                   val b = Button(this)
                   b.text = text
                   b.isAllCaps = false
+                  b.setTextColor(0xFF050914.toInt())
+                  val bg = android.graphics.drawable.GradientDrawable(
+                      android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                      intArrayOf(0xFF2EE6A8.toInt(), 0xFF6EC1FF.toInt())
+                  )
+                  bg.cornerRadius = dp(14).toFloat()
+                  b.background = bg
                   b.setOnClickListener { onClick() }
-                  col.addView(b)
+                  val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  lp.setMargins(0, dp(6), 0, dp(6))
+                  col.addView(b, lp)
               }
 
               private fun open(i: Intent) {
@@ -6842,17 +7675,31 @@ jobs:
               private val running = WeakHashMap<TextView, Runnable>()
 
               // prefix is shown at once (for example the question), then text is typed after it.
-              fun type(tv: TextView, text: CharSequence, prefix: CharSequence = "") {
+              // targetMs: roughly how long the voice takes to say the text, so the typing can keep pace with it.
+              fun type(tv: TextView, text: CharSequence, prefix: CharSequence = "", targetMs: Long = 0L) {
                   cancel(tv)
                   val full = text.toString()
                   val pre = prefix.toString()
-                  val enabled = tv.context.getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("typewriter", true)
-                  if (!enabled || full.length < 4) {
+                  val sp = tv.context.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+                  if (!sp.getBoolean("typewriter", true) || full.length < 4) {
                       tv.text = pre + full
                       return
                   }
+                  val speed = sp.getString("typing_speed", "normal") ?: "normal"
+                  var tickMs = when (speed) {
+                      "slow" -> 55L
+                      "fast" -> 16L
+                      else -> 30L
+                  }
+                  val maxMs = when (speed) {
+                      "slow" -> 30000L
+                      "fast" -> 6000L
+                      else -> 15000L
+                  }
                   val total = full.length
-                  val perTick = Math.max(1, total / 220)
+                  if (targetMs > 0L) tickMs = Math.min(95L, Math.max(tickMs, targetMs / total))
+                  val maxTicks = Math.max(1L, (if (targetMs > 0L) 60000L else maxMs) / tickMs)
+                  val perTick = Math.max(1, Math.ceil(total.toDouble() / maxTicks.toDouble()).toInt())
                   var shown = 0
                   val r = object : Runnable {
                       override fun run() {
@@ -6860,7 +7707,7 @@ jobs:
                           if (shown < total && Character.isHighSurrogate(full[shown - 1])) shown++
                           tv.text = pre + full.substring(0, shown)
                           if (shown < total) {
-                              main.postDelayed(this, 16L)
+                              main.postDelayed(this, tickMs)
                           } else {
                               running.remove(tv)
                           }
@@ -6869,6 +7716,8 @@ jobs:
                   running[tv] = r
                   r.run()
               }
+
+              fun isTyping(tv: TextView): Boolean = running.containsKey(tv)
 
               fun cancel(tv: TextView) {
                   val r = running.remove(tv)
@@ -6930,6 +7779,7 @@ jobs:
                       ?: contactNumber(ctx, t)
                       ?: reminder(ctx, t)
                       ?: exportHistory(ctx, t)
+                      ?: selfCheckToggle(ctx, t)
               }
 
               // ------------------------------------------------------------------ small helpers
@@ -7686,6 +8536,14 @@ jobs:
                   val sameDay = at.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR) && at.get(Calendar.YEAR) == now.get(Calendar.YEAR)
                   val whenText = SimpleDateFormat("h:mm a", Locale.US).format(at.time) + (if (sameDay) "" else " " + SimpleDateFormat("EEEE", Locale.US).format(at.time))
                   return CmdResult("Okay, I will remind you to $task at $whenText.")
+              }
+
+              private fun selfCheckToggle(ctx: Context, t: String): CmdResult? {
+                  val on = Regex("^(please )?((double ?-?check|check) (your|my) (answers|work)|(always )?double ?-?check( yourself| everything)?|correct yourself automatically)( please)?$").containsMatchIn(t)
+                  val off = Regex("^(please )?(stop|do not|don't) (double ?-?checking|checking (your )?answers)( please)?$").containsMatchIn(t)
+                  if (!on && !off) return null
+                  sp(ctx).edit().putBoolean("self_check", on).apply()
+                  return CmdResult(if (on) "Okay, I will double-check my answers and correct myself if I find a mistake. It takes a little longer." else "Okay, I will stop double-checking my answers.")
               }
 
               // ------------------------------------------------------------------ share conversation history
