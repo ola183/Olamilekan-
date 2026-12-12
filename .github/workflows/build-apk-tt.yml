@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v4.5
+name: Build MOOREX Hub APK v4.6
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 45
-                  versionName = "4.5"
+                  versionCode = 46
+                  versionName = "4.6"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -120,6 +120,8 @@ jobs:
               implementation("androidx.camera:camera-lifecycle:1.3.4")
               implementation("androidx.camera:camera-view:1.3.4")
               implementation("com.google.guava:guava:32.1.3-android")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47")
           }
           EOF
 
@@ -1362,6 +1364,7 @@ jobs:
                   const val ACTION_CONVO_OFF = "com.olamoore.morex.ACTION_CONVO_OFF"
                   const val ACTION_DRIVING_TOGGLE = "com.olamoore.morex.ACTION_DRIVING_TOGGLE"
                   const val ACTION_REMINDER = "com.olamoore.morex.ACTION_REMINDER"
+                  const val ACTION_WAKE_REFRESH = "com.olamoore.morex.ACTION_WAKE_REFRESH"
 
                   const val QUIET_START_HOUR = 23
                   const val QUIET_END_HOUR = 6
@@ -1376,6 +1379,7 @@ jobs:
               private val orb by lazy { OrbOverlay(this) { onOrbTap() } }
               private val callerAnnouncer by lazy { CallerAnnouncer(this) }
               private val clapFinder by lazy { ClapFinderMonitor(this) }
+              private val wakeWord by lazy { WakeWordMonitor(this) { onWakeWord() } }
 
               private val powerReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context, intent: Intent?) {
@@ -1436,7 +1440,7 @@ jobs:
                       PendingIntent.getService(this, 79, drivingIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v4.5 Ready")
+                      .setContentTitle("MOOREX AI Hub v4.6 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -1499,6 +1503,20 @@ jobs:
                   try { startActivity(i) } catch (_: Exception) {}
               }
 
+              // "Hey Morex" was heard: open the voice screen, which says the time-based greeting and then listens
+              private fun onWakeWord() {
+                  val i = Intent(this, VoiceActivity::class.java).apply {
+                      putExtra("greet", true)
+                      putExtra("wake", true)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  }
+                  try { startActivity(i) } catch (_: Exception) {}
+                  // If the screen could not open, start listening for the wake word again
+                  android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                      if (!appVisible && !convoHold) wakeWord.start()
+                  }, 10000L)
+              }
+
               private fun speakTime() {
                   if (!getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("hourly_time", true)) return
                   val cal = Calendar.getInstance()
@@ -1553,6 +1571,7 @@ jobs:
                   MorexVoiceEngine.ensure(this)
                   callerAnnouncer.start()
                   clapFinder.start()
+                  wakeWord.start()
                   ContextCompat.registerReceiver(
                       this,
                       powerReceiver,
@@ -1603,8 +1622,10 @@ jobs:
                   }
                   if (appVisible || convoHold) {
                       clapFinder.stop()
+                      wakeWord.stop()
                   } else {
                       clapFinder.start()
+                      wakeWord.start()
                   }
                   callerAnnouncer.start()
                   scheduleNextHour()
@@ -1615,12 +1636,266 @@ jobs:
                   orb.hide()
                   callerAnnouncer.stop()
                   clapFinder.stop()
+                  wakeWord.stop()
                   try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
                   try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
                   super.onDestroy()
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+
+      - name: Cache Vosk wake word model
+        uses: actions/cache@v4
+        with:
+          path: vosk-model-small-en-us-0.15.zip
+          key: vosk-model-small-en-us-0.15-v1
+
+      - name: Download Vosk wake word model into app assets
+        run: |
+          set -e
+          if [ ! -s vosk-model-small-en-us-0.15.zip ]; then
+            curl -L --fail --retry 4 --retry-delay 5 -o vosk-model-small-en-us-0.15.zip \
+              https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          fi
+          rm -rf vosk-tmp app/src/main/assets/vosk-model
+          mkdir -p vosk-tmp
+          unzip -q vosk-model-small-en-us-0.15.zip -d vosk-tmp
+          mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/vosk-model
+          rm -rf vosk-tmp
+          ls app/src/main/assets/vosk-model
+
+      - name: Write WakeWordMonitor.kt
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/WakeWordMonitor.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Handler
+          import android.os.Looper
+          import androidx.core.content.ContextCompat
+          import org.json.JSONObject
+          import org.vosk.LibVosk
+          import org.vosk.LogLevel
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.util.Calendar
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.math.abs
+          import kotlin.math.max
+
+          // Listens for "Hey Morex" completely offline (Vosk, restricted to a tiny grammar).
+          class WakeWordMonitor(private val ctx: Context, private val onWake: () -> Unit) {
+
+              companion object {
+                  private const val MODEL_ASSET = "vosk-model"
+                  private const val SAMPLE_RATE = 16000
+
+                  @Volatile private var model: Model? = null
+                  @Volatile private var failed = false
+                  @Volatile private var failureSpoken = false
+                  @Volatile private var pausedUntil = 0L
+
+                  // Other parts of the app can call this when they are about to make a sound
+                  fun pauseFor(ms: Long) {
+                      val until = System.currentTimeMillis() + ms
+                      if (until > pausedUntil) pausedUntil = until
+                  }
+
+                  // Good morning / afternoon / evening from the phone's clock
+                  fun greeting(): String {
+                      val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                      val hello = if (h < 12) "Good morning" else if (h < 17) "Good afternoon" else "Good evening"
+                      return "$hello. How can I assist you today?"
+                  }
+              }
+
+              private val prefs = ctx.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+              private val running = AtomicBoolean(false)
+              private val generation = AtomicInteger(0)
+              private var worker: Thread? = null
+
+              // Only these phrases are allowed, so the recognizer cannot wander off into normal speech.
+              // Several spellings of how "Morex" sounds, because it is not an English word.
+              private val grammar = "[\"hey more ex\", \"hey more x\", \"hey moore ex\", \"hey mo rex\", " +
+                  "\"hey more rex\", \"hey more racks\", \"hey more wrecks\", \"hey moore x\", \"[unk]\"]"
+
+              private val wakeRegex = Regex("\\bhey (more|moore|mo)\\s?(ex|x|rex|racks|wrecks)\\b")
+
+              private fun matches(json: String): Boolean {
+                  return try {
+                      val o = JSONObject(json)
+                      val text = (if (o.has("text")) o.optString("text") else o.optString("partial")).lowercase()
+                      text.isNotEmpty() && wakeRegex.containsMatchIn(text)
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              private fun copyAssets(path: String, dest: File) {
+                  val list = ctx.assets.list(path) ?: return
+                  if (list.isEmpty()) {
+                      dest.parentFile?.mkdirs()
+                      ctx.assets.open(path).use { input ->
+                          FileOutputStream(dest).use { out -> input.copyTo(out) }
+                      }
+                  } else {
+                      dest.mkdirs()
+                      for (name in list) copyAssets("$path/$name", File(dest, name))
+                  }
+              }
+
+              private fun prepareModel(): Model? {
+                  model?.let { return it }
+                  synchronized(WakeWordMonitor::class.java) {
+                      if (model == null) {
+                          try {
+                              val dir = File(ctx.filesDir, "vosk-model-ready")
+                              val flag = File(ctx.filesDir, "vosk-model-ready.flag")
+                              if (!flag.exists() || !dir.exists()) {
+                                  dir.deleteRecursively()
+                                  copyAssets(MODEL_ASSET, dir)
+                                  flag.writeText("ok")
+                              }
+                              try { LibVosk.setLogLevel(LogLevel.WARNINGS) } catch (_: Throwable) {}
+                              model = Model(dir.absolutePath)
+                          } catch (_: Throwable) {
+                              failed = true
+                          }
+                      }
+                  }
+                  return model
+              }
+
+              private fun reportFailureOnce() {
+                  if (failureSpoken) return
+                  failureSpoken = true
+                  Handler(Looper.getMainLooper()).post {
+                      MorexVoiceEngine.speak(ctx, "The wake word could not start on this phone.")
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              fun start() {
+                  if (running.get()) return
+                  if (failed) return
+                  if (!prefs.getBoolean("wake_word_enabled", true)) return
+                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+
+                  running.set(true)
+                  val myGen = generation.incrementAndGet()
+
+                  val t = Thread {
+                      var recorder: AudioRecord? = null
+                      var rec: Recognizer? = null
+                      var woke = false
+                      try {
+                          val m = prepareModel()
+                          if (m == null) {
+                              reportFailureOnce()
+                              return@Thread
+                          }
+                          if (!(running.get() && generation.get() == myGen)) return@Thread
+
+                          rec = Recognizer(m, SAMPLE_RATE.toFloat(), grammar)
+
+                          val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                          if (minBuf <= 0) return@Thread
+                          val ar = AudioRecord(
+                              MediaRecorder.AudioSource.MIC,
+                              SAMPLE_RATE,
+                              AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT,
+                              max(minBuf * 2, 8192)
+                          )
+                          recorder = ar
+                          if (ar.state != AudioRecord.STATE_INITIALIZED) return@Thread
+                          ar.startRecording()
+
+                          val buf = ShortArray(1600)   // 100 ms
+                          var baseline = 500.0
+                          var lastLoud = 0L
+                          var idle = true
+                          var resumeAt = 0L
+                          var needFresh = false
+
+                          while (running.get() && generation.get() == myGen) {
+                              if (!prefs.getBoolean("wake_word_enabled", true)) break
+
+                              val read = ar.read(buf, 0, buf.size)
+                              if (read <= 0) continue
+                              val now = System.currentTimeMillis()
+
+                              // Do not listen to Morex's own voice or to sounds the app just made
+                              if (MorexVoiceEngine.isSpeaking() || now < pausedUntil) {
+                                  resumeAt = now + 1200L
+                                  needFresh = true
+                                  continue
+                              }
+                              if (now < resumeAt) continue
+                              if (needFresh) {
+                                  needFresh = false
+                                  try { rec?.close() } catch (_: Throwable) {}
+                                  rec = Recognizer(m, SAMPLE_RATE.toFloat(), grammar)
+                                  idle = true
+                                  lastLoud = 0L
+                              }
+                              val r = rec ?: break
+
+                              var peak = 0
+                              for (i in 0 until read) {
+                                  val v = abs(buf[i].toInt())
+                                  if (v > peak) peak = v
+                              }
+                              if (peak < baseline * 3) baseline = max(250.0, baseline * 0.98 + peak * 0.02)
+                              if (peak > max(700.0, baseline * 2.5)) lastLoud = now
+
+                              // Quiet room: skip decoding to save battery. Keep feeding for 1.5 s after the last sound.
+                              if (now - lastLoud > 1500L) {
+                                  if (!idle) {
+                                      idle = true
+                                      val fin = r.finalResult
+                                      if (matches(fin)) { woke = true; break }
+                                  }
+                                  continue
+                              }
+                              idle = false
+
+                              val endpoint = r.acceptWaveForm(buf, read)
+                              val json = if (endpoint) r.result else r.partialResult
+                              if (matches(json)) { woke = true; break }
+                          }
+                      } catch (_: Throwable) {
+                      } finally {
+                          try { recorder?.stop() } catch (_: Throwable) {}
+                          try { recorder?.release() } catch (_: Throwable) {}
+                          try { rec?.close() } catch (_: Throwable) {}
+                          if (generation.get() == myGen) running.set(false)
+                          if (woke) Handler(Looper.getMainLooper()).post { onWake() }
+                      }
+                  }
+                  t.isDaemon = true
+                  worker = t
+                  t.start()
+              }
+
+              fun stop() {
+                  running.set(false)
+                  generation.incrementAndGet()
+                  try { worker?.interrupt() } catch (_: Exception) {}
+                  worker = null
+              }
           }
           EOF
 
@@ -3102,6 +3377,7 @@ jobs:
               private var recognizer: SpeechRecognizer? = null
               private var finished = false
               private var greet = false
+              private var wakeGreet = false
               private var pendingLaunch: Intent? = null
               private var lastRaw = ""
               private var pendingPerms: Array<String> = arrayOf()
@@ -3197,6 +3473,19 @@ jobs:
                   }
 
                   greet = intent?.getBooleanExtra("greet", false) == true
+                  wakeGreet = intent?.getBooleanExtra("wake", false) == true
+                  if (wakeGreet) {
+                      // Woken by "Hey Morex": light up the screen, even from the lock screen
+                      if (android.os.Build.VERSION.SDK_INT >= 27) {
+                          setShowWhenLocked(true)
+                          setTurnScreenOn(true)
+                      } else {
+                          window.addFlags(
+                              android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                                  android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                          )
+                      }
+                  }
                   shotFlow = intent?.getBooleanExtra("shot_flow", false) == true
                   safetyFlow = intent?.getBooleanExtra("safety_flow", false) == true
                   replyFlow = intent?.getBooleanExtra("reply_flow", false) == true
@@ -3273,9 +3562,10 @@ jobs:
                       return
                   }
                   if (greet) {
+                      val hello = if (wakeGreet) WakeWordMonitor.greeting() else "Hey, I'm listening."
                       orbView.mode = 3
-                      Typewriter.type(label, "Hey, I'm listening.")
-                      MorexVoiceEngine.speak(this, "Hey, I'm listening.", "greet")
+                      Typewriter.type(label, hello)
+                      MorexVoiceEngine.speak(this, hello, "greet")
                   } else {
                       startListening()
                   }
@@ -6505,6 +6795,10 @@ jobs:
                   toggle("Read messages aloud while driving", "driving_read", true)
                   editBox("Auto-reply message", "driving_message", "I am driving right now and cannot reply. I will get back to you as soon as I arrive.")
 
+                  section("Wake word")
+                  note("Say Hey Morex any time and Morex opens, greets you (good morning, afternoon or evening) and listens. It works offline. The first start takes a few seconds while the speech model loads.")
+                  toggle("Wake word (Hey Morex)", "wake_word_enabled", true)
+
                   section("Clap finder")
                   toggle("Clap finder (3 claps)", "clap_enabled", true)
                   toggle("Clap finder also works when the screen is on", "clap_screen_on", false)
@@ -6631,6 +6925,15 @@ jobs:
                   sw.background = bg
                   sw.setOnCheckedChangeListener { _, checked ->
                       prefs.edit().putBoolean(key, checked).apply()
+                      if (key == "wake_word_enabled") {
+                          try {
+                              androidx.core.content.ContextCompat.startForegroundService(
+                                  this,
+                                  Intent(this, HubKeepAliveService::class.java).setAction(HubKeepAliveService.ACTION_WAKE_REFRESH)
+                              )
+                          } catch (_: Exception) {
+                          }
+                      }
                   }
                   val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                   lp.setMargins(0, 0, 0, dp(8))
@@ -8566,7 +8869,7 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v4.5
+      - name: Build MOOREX Hub APK v4.6
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -8585,17 +8888,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v4.5 Artifact
+      - name: Upload MOOREX Hub v4.6 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v4.5-APK
+          name: MOOREX-Hub-v4.6-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v4.5
+      - name: Publish Release v4.6
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v4.5.apk
-          gh release create "hub-v4-5-${{ github.run_number }}" MOOREX-Hub-v4.5.apk \
-            --title "MOOREX Hub APK v4.5 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v4.5: six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.1 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v4.6.apk
+          gh release create "hub-v4-6-${{ github.run_number }}" MOOREX-Hub-v4.6.apk \
+            --title "MOOREX Hub APK v4.6 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v4.6: offline Hey Morex wake word with a time-based greeting (Vosk); six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
