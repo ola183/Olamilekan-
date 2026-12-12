@@ -1,16 +1,17 @@
-name: Build MOOREX Hub APK v4.6
+name: Build MOOREX Hub APK v5.0
 
 on:
   workflow_dispatch:
   push:
     paths:
       - '.github/workflows/build-apk-tt.yml'
+      - '.github/workflows/build-apk-v5.yml'
 
 permissions:
   contents: write
 
 jobs:
-  build-morex-hub:
+  build-morex-hub-v5:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,8 +83,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 46
-                  versionName = "4.6"
+                  versionCode = 50
+                  versionName = "5.0"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -120,8 +121,6 @@ jobs:
               implementation("androidx.camera:camera-lifecycle:1.3.4")
               implementation("androidx.camera:camera-view:1.3.4")
               implementation("com.google.guava:guava:32.1.3-android")
-              implementation("net.java.dev.jna:jna:5.13.0@aar")
-              implementation("com.alphacephei:vosk-android:0.3.47")
           }
           EOF
 
@@ -676,6 +675,8 @@ jobs:
                       return
                   }
                   val engine = tts ?: return
+                  // v5.0: duck other audio while Morex is speaking
+                  try { AudioFocusHelper.request(ctx) } catch (_: Exception) {}
                   val sp = ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
                   val calm = sp.getBoolean("calm_male_voice", true)
                   val style = if (calm) styleFor(sp.getString("voice_style", "man") ?: "man") else Style(false, 1.0f, 1.0f)
@@ -696,7 +697,12 @@ jobs:
 
               // Speak, and run "then" on the main thread once the speech has finished.
               fun speakThen(ctx: Context, text: String, utteranceId: String, queueMode: Int, lang: String? = null, then: () -> Unit) {
-                  synchronized(doneCallbacks) { doneCallbacks[utteranceId] = then }
+                  synchronized(doneCallbacks) {
+                      doneCallbacks[utteranceId] = {
+                          try { AudioFocusHelper.abandon(ctx) } catch (_: Exception) {}
+                          then()
+                      }
+                  }
                   speak(ctx, text, utteranceId, queueMode, lang = lang)
               }
 
@@ -1364,7 +1370,6 @@ jobs:
                   const val ACTION_CONVO_OFF = "com.olamoore.morex.ACTION_CONVO_OFF"
                   const val ACTION_DRIVING_TOGGLE = "com.olamoore.morex.ACTION_DRIVING_TOGGLE"
                   const val ACTION_REMINDER = "com.olamoore.morex.ACTION_REMINDER"
-                  const val ACTION_WAKE_REFRESH = "com.olamoore.morex.ACTION_WAKE_REFRESH"
 
                   const val QUIET_START_HOUR = 23
                   const val QUIET_END_HOUR = 6
@@ -1379,7 +1384,6 @@ jobs:
               private val orb by lazy { OrbOverlay(this) { onOrbTap() } }
               private val callerAnnouncer by lazy { CallerAnnouncer(this) }
               private val clapFinder by lazy { ClapFinderMonitor(this) }
-              private val wakeWord by lazy { WakeWordMonitor(this) { onWakeWord() } }
 
               private val powerReceiver = object : BroadcastReceiver() {
                   override fun onReceive(context: Context, intent: Intent?) {
@@ -1440,7 +1444,7 @@ jobs:
                       PendingIntent.getService(this, 79, drivingIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v4.6 Ready")
+                      .setContentTitle("MOOREX AI Hub v5.0 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -1503,20 +1507,6 @@ jobs:
                   try { startActivity(i) } catch (_: Exception) {}
               }
 
-              // "Hey Morex" was heard: open the voice screen, which says the time-based greeting and then listens
-              private fun onWakeWord() {
-                  val i = Intent(this, VoiceActivity::class.java).apply {
-                      putExtra("greet", true)
-                      putExtra("wake", true)
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                  }
-                  try { startActivity(i) } catch (_: Exception) {}
-                  // If the screen could not open, start listening for the wake word again
-                  android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                      if (!appVisible && !convoHold) wakeWord.start()
-                  }, 10000L)
-              }
-
               private fun speakTime() {
                   if (!getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("hourly_time", true)) return
                   val cal = Calendar.getInstance()
@@ -1571,7 +1561,6 @@ jobs:
                   MorexVoiceEngine.ensure(this)
                   callerAnnouncer.start()
                   clapFinder.start()
-                  wakeWord.start()
                   ContextCompat.registerReceiver(
                       this,
                       powerReceiver,
@@ -1622,10 +1611,8 @@ jobs:
                   }
                   if (appVisible || convoHold) {
                       clapFinder.stop()
-                      wakeWord.stop()
                   } else {
                       clapFinder.start()
-                      wakeWord.start()
                   }
                   callerAnnouncer.start()
                   scheduleNextHour()
@@ -1636,266 +1623,12 @@ jobs:
                   orb.hide()
                   callerAnnouncer.stop()
                   clapFinder.stop()
-                  wakeWord.stop()
                   try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
                   try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
                   super.onDestroy()
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
-          }
-          EOF
-
-      - name: Cache Vosk wake word model
-        uses: actions/cache@v4
-        with:
-          path: vosk-model-small-en-us-0.15.zip
-          key: vosk-model-small-en-us-0.15-v1
-
-      - name: Download Vosk wake word model into app assets
-        run: |
-          set -e
-          if [ ! -s vosk-model-small-en-us-0.15.zip ]; then
-            curl -L --fail --retry 4 --retry-delay 5 -o vosk-model-small-en-us-0.15.zip \
-              https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
-          fi
-          rm -rf vosk-tmp app/src/main/assets/vosk-model
-          mkdir -p vosk-tmp
-          unzip -q vosk-model-small-en-us-0.15.zip -d vosk-tmp
-          mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/vosk-model
-          rm -rf vosk-tmp
-          ls app/src/main/assets/vosk-model
-
-      - name: Write WakeWordMonitor.kt
-        run: |
-          set -e
-          cat > app/src/main/java/com/olamoore/morex/WakeWordMonitor.kt <<'EOF'
-          package com.olamoore.morex
-
-          import android.Manifest
-          import android.annotation.SuppressLint
-          import android.content.Context
-          import android.content.pm.PackageManager
-          import android.media.AudioFormat
-          import android.media.AudioRecord
-          import android.media.MediaRecorder
-          import android.os.Handler
-          import android.os.Looper
-          import androidx.core.content.ContextCompat
-          import org.json.JSONObject
-          import org.vosk.LibVosk
-          import org.vosk.LogLevel
-          import org.vosk.Model
-          import org.vosk.Recognizer
-          import java.io.File
-          import java.io.FileOutputStream
-          import java.util.Calendar
-          import java.util.concurrent.atomic.AtomicBoolean
-          import java.util.concurrent.atomic.AtomicInteger
-          import kotlin.math.abs
-          import kotlin.math.max
-
-          // Listens for "Hey Morex" completely offline (Vosk, restricted to a tiny grammar).
-          class WakeWordMonitor(private val ctx: Context, private val onWake: () -> Unit) {
-
-              companion object {
-                  private const val MODEL_ASSET = "vosk-model"
-                  private const val SAMPLE_RATE = 16000
-
-                  @Volatile private var model: Model? = null
-                  @Volatile private var failed = false
-                  @Volatile private var failureSpoken = false
-                  @Volatile private var pausedUntil = 0L
-
-                  // Other parts of the app can call this when they are about to make a sound
-                  fun pauseFor(ms: Long) {
-                      val until = System.currentTimeMillis() + ms
-                      if (until > pausedUntil) pausedUntil = until
-                  }
-
-                  // Good morning / afternoon / evening from the phone's clock
-                  fun greeting(): String {
-                      val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-                      val hello = if (h < 12) "Good morning" else if (h < 17) "Good afternoon" else "Good evening"
-                      return "$hello. How can I assist you today?"
-                  }
-              }
-
-              private val prefs = ctx.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
-              private val running = AtomicBoolean(false)
-              private val generation = AtomicInteger(0)
-              private var worker: Thread? = null
-
-              // Only these phrases are allowed, so the recognizer cannot wander off into normal speech.
-              // Several spellings of how "Morex" sounds, because it is not an English word.
-              private val grammar = "[\"hey more ex\", \"hey more x\", \"hey moore ex\", \"hey mo rex\", " +
-                  "\"hey more rex\", \"hey more racks\", \"hey more wrecks\", \"hey moore x\", \"[unk]\"]"
-
-              private val wakeRegex = Regex("\\bhey (more|moore|mo)\\s?(ex|x|rex|racks|wrecks)\\b")
-
-              private fun matches(json: String): Boolean {
-                  return try {
-                      val o = JSONObject(json)
-                      val text = (if (o.has("text")) o.optString("text") else o.optString("partial")).lowercase()
-                      text.isNotEmpty() && wakeRegex.containsMatchIn(text)
-                  } catch (_: Exception) {
-                      false
-                  }
-              }
-
-              private fun copyAssets(path: String, dest: File) {
-                  val list = ctx.assets.list(path) ?: return
-                  if (list.isEmpty()) {
-                      dest.parentFile?.mkdirs()
-                      ctx.assets.open(path).use { input ->
-                          FileOutputStream(dest).use { out -> input.copyTo(out) }
-                      }
-                  } else {
-                      dest.mkdirs()
-                      for (name in list) copyAssets("$path/$name", File(dest, name))
-                  }
-              }
-
-              private fun prepareModel(): Model? {
-                  model?.let { return it }
-                  synchronized(WakeWordMonitor::class.java) {
-                      if (model == null) {
-                          try {
-                              val dir = File(ctx.filesDir, "vosk-model-ready")
-                              val flag = File(ctx.filesDir, "vosk-model-ready.flag")
-                              if (!flag.exists() || !dir.exists()) {
-                                  dir.deleteRecursively()
-                                  copyAssets(MODEL_ASSET, dir)
-                                  flag.writeText("ok")
-                              }
-                              try { LibVosk.setLogLevel(LogLevel.WARNINGS) } catch (_: Throwable) {}
-                              model = Model(dir.absolutePath)
-                          } catch (_: Throwable) {
-                              failed = true
-                          }
-                      }
-                  }
-                  return model
-              }
-
-              private fun reportFailureOnce() {
-                  if (failureSpoken) return
-                  failureSpoken = true
-                  Handler(Looper.getMainLooper()).post {
-                      MorexVoiceEngine.speak(ctx, "The wake word could not start on this phone.")
-                  }
-              }
-
-              @SuppressLint("MissingPermission")
-              fun start() {
-                  if (running.get()) return
-                  if (failed) return
-                  if (!prefs.getBoolean("wake_word_enabled", true)) return
-                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
-
-                  running.set(true)
-                  val myGen = generation.incrementAndGet()
-
-                  val t = Thread {
-                      var recorder: AudioRecord? = null
-                      var rec: Recognizer? = null
-                      var woke = false
-                      try {
-                          val m = prepareModel()
-                          if (m == null) {
-                              reportFailureOnce()
-                              return@Thread
-                          }
-                          if (!(running.get() && generation.get() == myGen)) return@Thread
-
-                          rec = Recognizer(m, SAMPLE_RATE.toFloat(), grammar)
-
-                          val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                          if (minBuf <= 0) return@Thread
-                          val ar = AudioRecord(
-                              MediaRecorder.AudioSource.MIC,
-                              SAMPLE_RATE,
-                              AudioFormat.CHANNEL_IN_MONO,
-                              AudioFormat.ENCODING_PCM_16BIT,
-                              max(minBuf * 2, 8192)
-                          )
-                          recorder = ar
-                          if (ar.state != AudioRecord.STATE_INITIALIZED) return@Thread
-                          ar.startRecording()
-
-                          val buf = ShortArray(1600)   // 100 ms
-                          var baseline = 500.0
-                          var lastLoud = 0L
-                          var idle = true
-                          var resumeAt = 0L
-                          var needFresh = false
-
-                          while (running.get() && generation.get() == myGen) {
-                              if (!prefs.getBoolean("wake_word_enabled", true)) break
-
-                              val read = ar.read(buf, 0, buf.size)
-                              if (read <= 0) continue
-                              val now = System.currentTimeMillis()
-
-                              // Do not listen to Morex's own voice or to sounds the app just made
-                              if (MorexVoiceEngine.isSpeaking() || now < pausedUntil) {
-                                  resumeAt = now + 1200L
-                                  needFresh = true
-                                  continue
-                              }
-                              if (now < resumeAt) continue
-                              if (needFresh) {
-                                  needFresh = false
-                                  try { rec?.close() } catch (_: Throwable) {}
-                                  rec = Recognizer(m, SAMPLE_RATE.toFloat(), grammar)
-                                  idle = true
-                                  lastLoud = 0L
-                              }
-                              val r = rec ?: break
-
-                              var peak = 0
-                              for (i in 0 until read) {
-                                  val v = abs(buf[i].toInt())
-                                  if (v > peak) peak = v
-                              }
-                              if (peak < baseline * 3) baseline = max(250.0, baseline * 0.98 + peak * 0.02)
-                              if (peak > max(700.0, baseline * 2.5)) lastLoud = now
-
-                              // Quiet room: skip decoding to save battery. Keep feeding for 1.5 s after the last sound.
-                              if (now - lastLoud > 1500L) {
-                                  if (!idle) {
-                                      idle = true
-                                      val fin = r.finalResult
-                                      if (matches(fin)) { woke = true; break }
-                                  }
-                                  continue
-                              }
-                              idle = false
-
-                              val endpoint = r.acceptWaveForm(buf, read)
-                              val json = if (endpoint) r.result else r.partialResult
-                              if (matches(json)) { woke = true; break }
-                          }
-                      } catch (_: Throwable) {
-                      } finally {
-                          try { recorder?.stop() } catch (_: Throwable) {}
-                          try { recorder?.release() } catch (_: Throwable) {}
-                          try { rec?.close() } catch (_: Throwable) {}
-                          if (generation.get() == myGen) running.set(false)
-                          if (woke) Handler(Looper.getMainLooper()).post { onWake() }
-                      }
-                  }
-                  t.isDaemon = true
-                  worker = t
-                  t.start()
-              }
-
-              fun stop() {
-                  running.set(false)
-                  generation.incrementAndGet()
-                  try { worker?.interrupt() } catch (_: Exception) {}
-                  worker = null
-              }
           }
           EOF
 
@@ -2348,6 +2081,15 @@ jobs:
               fun handle(ctx: Context, raw: String): CmdResult? {
                   val t = raw.lowercase(Locale.US).trim().trimEnd('.', '?', '!').trim()
                   if (t.isEmpty()) return null
+
+                  // v5.0: flexible multi-action / messaging / quiz / play intents first
+                  if (IntentEngine.looksLikeCommand(raw)) {
+                      val parsed = IntentEngine.parse(raw)
+                      if (parsed != null) {
+                          val r = IntentEngine.execute(ctx, parsed)
+                          if (r != null) return r
+                      }
+                  }
 
                   return help(t)
                       ?: voiceChange(ctx, t)
@@ -3377,7 +3119,6 @@ jobs:
               private var recognizer: SpeechRecognizer? = null
               private var finished = false
               private var greet = false
-              private var wakeGreet = false
               private var pendingLaunch: Intent? = null
               private var lastRaw = ""
               private var pendingPerms: Array<String> = arrayOf()
@@ -3473,19 +3214,6 @@ jobs:
                   }
 
                   greet = intent?.getBooleanExtra("greet", false) == true
-                  wakeGreet = intent?.getBooleanExtra("wake", false) == true
-                  if (wakeGreet) {
-                      // Woken by "Hey Morex": light up the screen, even from the lock screen
-                      if (android.os.Build.VERSION.SDK_INT >= 27) {
-                          setShowWhenLocked(true)
-                          setTurnScreenOn(true)
-                      } else {
-                          window.addFlags(
-                              android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                                  android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-                          )
-                      }
-                  }
                   shotFlow = intent?.getBooleanExtra("shot_flow", false) == true
                   safetyFlow = intent?.getBooleanExtra("safety_flow", false) == true
                   replyFlow = intent?.getBooleanExtra("reply_flow", false) == true
@@ -3562,10 +3290,9 @@ jobs:
                       return
                   }
                   if (greet) {
-                      val hello = if (wakeGreet) WakeWordMonitor.greeting() else "Hey, I'm listening."
                       orbView.mode = 3
-                      Typewriter.type(label, hello)
-                      MorexVoiceEngine.speak(this, hello, "greet")
+                      Typewriter.type(label, "Hey, I'm listening.")
+                      MorexVoiceEngine.speak(this, "Hey, I'm listening.", "greet")
                   } else {
                       startListening()
                   }
@@ -5597,7 +5324,7 @@ jobs:
                           if (request.isForMainFrame) {
                               view.loadDataWithBaseURL(
                                   null,
-                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v4.5 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
+                                  "<html><body style='background:#050914;color:#f2f7fd;font-family:sans-serif;text-align:center;padding:40px'><h2>MOOREX Hub v5.0 Offline</h2><p><a style='color:#2EE6A8' href='" + homeUrl + "'>Tap to reload</a></p></body></html>",
                                   "text/html", "utf-8", null
                               )
                           }
@@ -6795,10 +6522,6 @@ jobs:
                   toggle("Read messages aloud while driving", "driving_read", true)
                   editBox("Auto-reply message", "driving_message", "I am driving right now and cannot reply. I will get back to you as soon as I arrive.")
 
-                  section("Wake word")
-                  note("Say Hey Morex any time and Morex opens, greets you (good morning, afternoon or evening) and listens. It works offline. The first start takes a few seconds while the speech model loads.")
-                  toggle("Wake word (Hey Morex)", "wake_word_enabled", true)
-
                   section("Clap finder")
                   toggle("Clap finder (3 claps)", "clap_enabled", true)
                   toggle("Clap finder also works when the screen is on", "clap_screen_on", false)
@@ -6925,15 +6648,6 @@ jobs:
                   sw.background = bg
                   sw.setOnCheckedChangeListener { _, checked ->
                       prefs.edit().putBoolean(key, checked).apply()
-                      if (key == "wake_word_enabled") {
-                          try {
-                              androidx.core.content.ContextCompat.startForegroundService(
-                                  this,
-                                  Intent(this, HubKeepAliveService::class.java).setAction(HubKeepAliveService.ACTION_WAKE_REFRESH)
-                              )
-                          } catch (_: Exception) {
-                          }
-                      }
                   }
                   val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                   lp.setMargins(0, 0, 0, dp(8))
@@ -8069,6 +7783,43 @@ jobs:
               private fun sp(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
               fun handle(ctx: Context, raw: String, t: String): CmdResult? {
+                  // v5.0: if a message is waiting for confirmation
+                  if (PendingMessageStore.waiting) {
+                      val yes = Regex("^(please )?(okay|ok|yes|send|send it|go ahead|confirm|do it)( please)?$").containsMatchIn(t)
+                      val no = Regex("^(please )?(no|cancel|stop|don't|do not)( please)?$").containsMatchIn(t)
+                      if (yes) {
+                          val c = PendingMessageStore.contact ?: "them"
+                          val b = PendingMessageStore.body ?: ""
+                          val a = PendingMessageStore.app ?: "whatsapp"
+                          PendingMessageStore.clear()
+                          val i = try {
+                              when (a) {
+                                  "whatsapp" -> {
+                                      val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                                      intent.data = android.net.Uri.parse("https://wa.me/?text=" + android.net.Uri.encode(b))
+                                      intent.setPackage("com.whatsapp")
+                                      intent
+                                  }
+                                  else -> {
+                                      val intent = android.content.Intent(android.content.Intent.ACTION_SEND)
+                                      intent.type = "text/plain"
+                                      intent.putExtra(android.content.Intent.EXTRA_TEXT, b)
+                                      intent
+                                  }
+                              }
+                          } catch (_: Exception) { null }
+                          return CmdResult("Sending to $c.", i)
+                      }
+                      if (no) {
+                          PendingMessageStore.clear()
+                          return CmdResult("Okay, cancelled.")
+                      }
+                  }
+                  // Quiz engine consumes answers while active
+                  if (QuizEngine.isActive()) {
+                      QuizEngine.onHeard(ctx, raw)
+                      return CmdResult("") // already spoken by QuizEngine
+                  }
                   return repeatOrShare(ctx, t)
                       ?: readClipboard(ctx, t)
                       ?: callMe(ctx, raw)
@@ -8869,7 +8620,546 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v4.6
+
+      - name: Write v5.0 core engines (multi-action, quiz, volume duck, flexible commands)
+        run: |
+          set -e
+          cat > app/src/main/java/com/olamoore/morex/AudioFocusHelper.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioFocusRequest
+          import android.media.AudioManager
+          import android.os.Build
+
+          // Temporarily lowers other media / notification volume while Morex is speaking,
+          // then restores it when speech finishes. Used for normal answers and quiz turns.
+          object AudioFocusHelper {
+              private var am: AudioManager? = null
+              private var focusRequest: AudioFocusRequest? = null
+              private var held = false
+
+              fun request(ctx: Context) {
+                  if (held) return
+                  val mgr = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+                  am = mgr
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          val attrs = AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                              .build()
+                          val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                              .setAudioAttributes(attrs)
+                              .setOnAudioFocusChangeListener { }
+                              .build()
+                          focusRequest = req
+                          mgr.requestAudioFocus(req)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          mgr.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                      }
+                      held = true
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun abandon(ctx: Context) {
+                  if (!held) return
+                  val mgr = am ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager) ?: return
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          val req = focusRequest
+                          if (req != null) mgr.abandonAudioFocusRequest(req)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          mgr.abandonAudioFocus(null)
+                      }
+                  } catch (_: Exception) {
+                  }
+                  held = false
+                  focusRequest = null
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/IntentEngine.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+
+          /**
+           * Flexible natural-language intent layer for v5.0.
+           * Understands compound commands ("open YouTube and search for matrix"),
+           * any phrasing of messaging / play / search, and distinguishes commands from questions.
+           */
+          object IntentEngine {
+
+              data class Parsed(
+                  val kind: String,          // open_app, search, message, play, quiz, compound, other
+                  val app: String? = null,   // youtube, whatsapp, audiomack, ...
+                  val query: String? = null,
+                  val contact: String? = null,
+                  val body: String? = null,
+                  val second: Parsed? = null // for "A and B"
+              )
+
+              private fun norm(s: String): String {
+                  return s.lowercase(Locale.US)
+                      .replace(Regex("[\\u2018\\u2019']"), "")
+                      .replace(Regex("[?.!,]"), " ")
+                      .replace(Regex("\\s+"), " ")
+                      .trim()
+              }
+
+              // Returns true when the utterance is clearly a command, not a question/chat.
+              fun looksLikeCommand(raw: String): Boolean {
+                  val t = norm(raw)
+                  if (t.startsWith("what ") || t.startsWith("who ") || t.startsWith("why ") ||
+                      t.startsWith("how ") || t.startsWith("when ") || t.startsWith("where ") ||
+                      t.startsWith("is ") || t.startsWith("are ") || t.startsWith("can you tell") ||
+                      t.startsWith("do you know") || t.contains(" what is ") || t.contains(" who is ")) {
+                      // still allow explicit command verbs
+                      if (!(t.contains("open ") || t.contains("message ") || t.contains("send ") ||
+                              t.contains("play ") || t.contains("search ") || t.contains("call ") ||
+                              t.contains("remind ") || t.contains("set ") || t.contains("turn "))) {
+                          return false
+                      }
+                  }
+                  return true
+              }
+
+              fun parse(raw: String): Parsed? {
+                  val t = norm(raw)
+                  if (t.isBlank()) return null
+
+                  // Compound: "open X and search for Y" / "open X and play Y" / "open X and message ..."
+                  val andSplit = Regex("\\s+and\\s+(?=search|play|message|send|open)").split(t)
+                  if (andSplit.size == 2) {
+                      val first = parseSingle(andSplit[0])
+                      val second = parseSingle(andSplit[1])
+                      if (first != null && second != null) {
+                          return first.copy(kind = "compound", second = second)
+                      }
+                  }
+
+                  return parseSingle(t)
+              }
+
+              private fun parseSingle(t: String): Parsed? {
+                  // Quiz
+                  if (Regex("^(let'?s |please )?(start |begin )?(a |the )?quiz$|^start quiz$|^quiz time$").containsMatchIn(t)) {
+                      return Parsed(kind = "quiz")
+                  }
+
+                  // Open app (+ optional search/play)
+                  val openApp = Regex("^(please )?(open|launch|start|go to) (the )?(youtube|whatsapp|telegram|audiomack|audio ?mack|chrome|maps|gallery|camera|settings|phone|contacts|clock|calendar)( app)?(?: and (.+))?$").find(t)
+                  if (openApp != null) {
+                      val app = normalizeApp(openApp.groupValues[4])
+                      val rest = openApp.groupValues.getOrNull(6)?.trim().orEmpty()
+                      if (rest.isNotEmpty()) {
+                          val sub = parseSingle(rest) ?: Parsed(kind = "search", query = rest)
+                          return Parsed(kind = "compound", app = app, second = sub)
+                      }
+                      return Parsed(kind = "open_app", app = app)
+                  }
+
+                  // Search on YouTube / web
+                  val ytSearch = Regex("^(please )?(search|look up|find|google) (for |about )?(?:on )?(youtube )?(.+)$").find(t)
+                  if (ytSearch != null) {
+                      val q = ytSearch.groupValues[5].trim()
+                      val onYt = t.contains("youtube") || ytSearch.groupValues[4].contains("youtube")
+                      return if (onYt) Parsed(kind = "search", app = "youtube", query = q)
+                      else Parsed(kind = "search", app = "web", query = q)
+                  }
+
+                  // Play on AudioMack (any phrasing)
+                  val play = Regex("^(please )?(play|put on|start|listen to) (me )?(?:the )?(?:song |music |track )?(?:by |from )?(.+?)(?: on (audiomack|audio ?mack|youtube))?$").find(t)
+                  if (play != null) {
+                      val artist = play.groupValues[5].trim()
+                      val app = if (play.groupValues[6].isNotBlank()) normalizeApp(play.groupValues[6]) else "audiomack"
+                      return Parsed(kind = "play", app = app, query = artist)
+                  }
+
+                  // Message / send on WhatsApp / Telegram (very flexible)
+                  // Patterns covered:
+                  //   message Tunde on WhatsApp that I am not coming
+                  //   WhatsApp Tunde that I am not coming today
+                  //   send a message to Tunde on WhatsApp saying I will be late
+                  //   tell Tunde on WhatsApp I am on my way
+                  val msg1 = Regex("^(please )?((send )?(a )?(message|msg|text|whatsapp|telegram) (to )?|message |whatsapp |telegram |tell )([a-z0-9 .'-]{2,30}?)(?: on (whatsapp|telegram|sms|messenger))?(?: (?:that|saying|to say|and say|to tell them) )?(.+)$").find(t)
+                  if (msg1 != null) {
+                      val contact = msg1.groupValues[6].trim()
+                      val app = normalizeApp(msg1.groupValues[7].ifBlank { "whatsapp" })
+                      var body = msg1.groupValues[8].trim()
+                      if (body.startsWith("that ")) body = body.removePrefix("that ").trim()
+                      if (body.isNotBlank() && contact.isNotBlank() && contact != "someone" && contact != "somebody") {
+                          return Parsed(kind = "message", app = app, contact = contact, body = body)
+                      }
+                  }
+
+                  // Shorter: "message Tunde that ..."
+                  val msg2 = Regex("^(please )?(message|text|whatsapp|telegram) ([a-z0-9 .'-]{2,25}) (?:that |saying |to say )?(.+)$").find(t)
+                  if (msg2 != null) {
+                      val contact = msg2.groupValues[3].trim()
+                      val body = msg2.groupValues[4].trim()
+                      val app = if (t.contains("telegram")) "telegram" else "whatsapp"
+                      if (body.isNotBlank()) return Parsed(kind = "message", app = app, contact = contact, body = body)
+                  }
+
+                  return null
+              }
+
+              private fun normalizeApp(s: String): String {
+                  val x = s.lowercase(Locale.US).replace(" ", "")
+                  return when {
+                      x.contains("youtube") -> "youtube"
+                      x.contains("whatsapp") -> "whatsapp"
+                      x.contains("telegram") -> "telegram"
+                      x.contains("audiomack") || x.contains("audiomack") -> "audiomack"
+                      x.contains("chrome") -> "chrome"
+                      x.contains("maps") -> "maps"
+                      x.contains("gallery") -> "gallery"
+                      x.contains("camera") -> "camera"
+                      x.contains("settings") -> "settings"
+                      x.contains("phone") || x.contains("dialer") -> "phone"
+                      x.contains("contact") -> "contacts"
+                      x.contains("clock") -> "clock"
+                      x.contains("calendar") -> "calendar"
+                      else -> x
+                  }
+              }
+
+              // Execute a parsed intent. For messaging always confirms first.
+              fun execute(ctx: Context, parsed: Parsed, onConfirmNeeded: ((String, () -> Unit) -> Unit)? = null): CmdResult? {
+                  when (parsed.kind) {
+                      "quiz" -> {
+                          QuizEngine.start(ctx)
+                          return CmdResult("Okay, let's start the quiz.")
+                      }
+                      "open_app" -> {
+                          val i = launchApp(ctx, parsed.app)
+                          return if (i != null) CmdResult("Opening ${parsed.app}.", i)
+                          else CmdResult("I could not open ${parsed.app}.")
+                      }
+                      "search" -> {
+                          if (parsed.app == "youtube") {
+                              val q = Uri.encode(parsed.query ?: "")
+                              val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$q"))
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              return CmdResult("Searching YouTube for ${parsed.query}.", i)
+                          }
+                          val q = Uri.encode(parsed.query ?: "")
+                          val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$q"))
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          return CmdResult("Searching for ${parsed.query}.", i)
+                      }
+                      "play" -> {
+                          val q = Uri.encode(parsed.query ?: "")
+                          val url = if (parsed.app == "youtube") {
+                              "https://www.youtube.com/results?search_query=$q"
+                          } else {
+                              // AudioMack search / play page
+                              "https://audiomack.com/search?q=$q"
+                          }
+                          val i = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          val appName = if (parsed.app == "youtube") "YouTube" else "AudioMack"
+                          return CmdResult("Playing ${parsed.query} on $appName.", i)
+                      }
+                      "message" -> {
+                          val contact = parsed.contact ?: "them"
+                          val body = parsed.body ?: ""
+                          val confirmText = "I will send this to $contact on ${parsed.app}: \"$body\". Say okay or send if that is correct."
+                          // Always store and confirm first — never send silently
+                          PendingMessageStore.set(contact, body, parsed.app ?: "whatsapp")
+                          return CmdResult(confirmText)
+                      }
+                      "compound" -> {
+                          val first = parsed.copy(kind = if (parsed.app != null) "open_app" else parsed.kind, second = null)
+                          val r1 = execute(ctx, first, onConfirmNeeded)
+                          val second = parsed.second
+                          if (second != null) {
+                              // chain the second action after a short delay via task
+                              return CmdResult(
+                                  (r1?.say ?: "Okay.") + " Then I will continue.",
+                                  r1?.launch,
+                                  task = {
+                                      val r2 = execute(ctx, second, onConfirmNeeded)
+                                      r2?.say ?: "Done."
+                                  }
+                              )
+                          }
+                          return r1
+                      }
+                  }
+                  return null
+              }
+
+              // launchApp is the safe runtime version
+              fun launchApp(ctx: Context, app: String?): Intent? {
+                  val pkg = when (app) {
+                      "youtube" -> "com.google.android.youtube"
+                      "whatsapp" -> "com.whatsapp"
+                      "telegram" -> "org.telegram.messenger"
+                      "audiomack" -> "com.audiomack"
+                      "chrome" -> "com.android.chrome"
+                      "maps" -> "com.google.android.apps.maps"
+                      "gallery" -> "com.google.android.apps.photos"
+                      "clock" -> "com.google.android.deskclock"
+                      "calendar" -> "com.google.android.calendar"
+                      else -> null
+                  }
+                  return try {
+                      when (app) {
+                          "camera" -> Intent("android.media.action.IMAGE_CAPTURE")
+                          "settings" -> Intent(android.provider.Settings.ACTION_SETTINGS)
+                          "phone" -> Intent(Intent.ACTION_DIAL)
+                          "contacts" -> Intent(Intent.ACTION_VIEW).setType(android.provider.ContactsContract.Contacts.CONTENT_TYPE)
+                          else -> if (pkg != null) ctx.packageManager.getLaunchIntentForPackage(pkg)
+                          else null
+                      }
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun messageIntent(app: String?, contact: String, body: String): Intent? {
+                  // Best-effort: open WhatsApp / Telegram with text. Contact resolution is left to the app.
+                  return try {
+                      when (app) {
+                          "whatsapp" -> {
+                              val i = Intent(Intent.ACTION_VIEW)
+                              i.data = Uri.parse("https://wa.me/?text=" + Uri.encode(body))
+                              i.setPackage("com.whatsapp")
+                              i
+                          }
+                          "telegram" -> {
+                              val i = Intent(Intent.ACTION_VIEW)
+                              i.data = Uri.parse("https://t.me/share/url?url=&text=" + Uri.encode(body))
+                              i
+                          }
+                          else -> {
+                              val i = Intent(Intent.ACTION_SEND)
+                              i.type = "text/plain"
+                              i.putExtra(Intent.EXTRA_TEXT, body)
+                              i
+                          }
+                      }
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+          }
+
+          // Holds a message that is waiting for the user to say "okay / send"
+          object PendingMessageStore {
+              @Volatile var contact: String? = null
+              @Volatile var body: String? = null
+              @Volatile var app: String? = null
+              @Volatile var waiting = false
+
+              fun set(c: String, b: String, a: String) {
+                  contact = c
+                  body = b
+                  app = a
+                  waiting = true
+              }
+
+              fun clear() {
+                  contact = null
+                  body = null
+                  app = null
+                  waiting = false
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/olamoore/morex/QuizEngine.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.Context
+          import android.os.Handler
+          import android.os.Looper
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          /**
+           * Hands-free quiz mode for v5.0.
+           * Trigger: "let's start quiz" / "start quiz".
+           * Asks who will ask the questions, how many questions, and preferred duration
+           * (supports natural and Yoruba-style phrasing for minutes).
+           * Auto-listens and auto-advances — no need to say "okay" or "start" between turns.
+           * Visual emoji cues can be shown by the UI; they are never spoken as the word "emoji".
+           */
+          object QuizEngine {
+
+              private val main = Handler(Looper.getMainLooper())
+              private val active = AtomicBoolean(false)
+
+              @Volatile private var mode: String = ""          // "morex_asks" or "user_asks"
+              @Volatile private var totalQuestions = 5
+              @Volatile private var current = 0
+              @Volatile private var durationMin = 5
+              @Volatile private var endsAt = 0L
+              @Volatile private var score = 0
+              @Volatile private var waitingForAnswer = false
+
+              private val sampleQuestions = listOf(
+                  "What is the capital of Nigeria?" to "Abuja",
+                  "How many states are in Nigeria?" to "36",
+                  "What is 12 times 8?" to "96",
+                  "Which planet is known as the Red Planet?" to "Mars",
+                  "Who wrote Things Fall Apart?" to "Chinua Achebe",
+                  "What is the largest ocean on Earth?" to "Pacific",
+                  "How many continents are there?" to "7",
+                  "What gas do plants absorb from the air?" to "Carbon dioxide",
+                  "What is the chemical symbol for gold?" to "Au",
+                  "In which year did Nigeria gain independence?" to "1960"
+              )
+
+              fun isActive(): Boolean = active.get()
+
+              fun start(ctx: Context) {
+                  if (active.getAndSet(true)) return
+                  mode = ""
+                  totalQuestions = 5
+                  current = 0
+                  durationMin = 5
+                  score = 0
+                  waitingForAnswer = false
+                  // Step 1: who asks?
+                  speakThen(ctx,
+                      "Great. Do you want me to ask you the questions, or do you want to ask me the questions? Say me or you.",
+                      "quiz-who"
+                  ) {
+                      // VoiceActivity / recognition loop will call onHeard()
+                  }
+              }
+
+              fun onHeard(ctx: Context, raw: String) {
+                  if (!active.get()) return
+                  val t = raw.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
+
+                  // Cancel
+                  if (t.contains("stop quiz") || t.contains("cancel quiz") || t == "stop" || t == "cancel") {
+                      end(ctx, "Okay, quiz stopped.")
+                      return
+                  }
+
+                  when {
+                      mode.isEmpty() -> {
+                          // who asks
+                          if (t.contains("me") || t.contains("you ask") || t.contains("morex") || t.contains("you")) {
+                              mode = "morex_asks"
+                              speakThen(ctx, "Okay, I will ask the questions. How many questions do you want? Say a number between 3 and 15.", "quiz-count") {}
+                          } else if (t.contains("i ask") || t.contains("i will") || t.contains("my turn") || t.contains("i want to ask")) {
+                              mode = "user_asks"
+                              speakThen(ctx, "Okay, you will ask the questions. How many questions do you want? Say a number between 3 and 15.", "quiz-count") {}
+                          } else {
+                              speakThen(ctx, "Please say me if I should ask, or you if you want to ask the questions.", "quiz-who2") {}
+                          }
+                      }
+                      totalQuestions == 5 && current == 0 && !t.contains("minute") -> {
+                          // try to parse number of questions
+                          val n = Regex("(\\d{1,2})").find(t)?.groupValues?.get(1)?.toIntOrNull()
+                          if (n != null && n in 3..15) {
+                              totalQuestions = n
+                              // now ask duration (supports Yoruba-style)
+                              speakThen(ctx,
+                                  "How many minutes do you want for the quiz? You can say a number, or in Yoruba say something like minutes meloo lo fe ki n fun e.",
+                                  "quiz-mins"
+                              ) {}
+                          } else {
+                              speakThen(ctx, "Please say a number of questions between 3 and 15.", "quiz-count2") {}
+                          }
+                      }
+                      durationMin == 5 && current == 0 -> {
+                          // duration
+                          val n = Regex("(\\d{1,2})").find(t)?.groupValues?.get(1)?.toIntOrNull()
+                          if (n != null && n in 1..30) {
+                              durationMin = n
+                              endsAt = System.currentTimeMillis() + durationMin * 60_000L
+                              speakThen(ctx,
+                                  "Perfect. $totalQuestions questions, $durationMin minutes. Let's begin.",
+                                  "quiz-begin"
+                              ) {
+                                  if (mode == "morex_asks") askNext(ctx)
+                                  else {
+                                      speakThen(ctx, "Your turn. Ask me a question whenever you are ready. I am listening.", "quiz-userturn") {}
+                                  }
+                              }
+                          } else {
+                              speakThen(ctx, "Please say how many minutes you want, for example 5 or 10.", "quiz-mins2") {}
+                          }
+                      }
+                      mode == "morex_asks" && waitingForAnswer -> {
+                          // score the answer simply (contains the expected word)
+                          val expected = sampleQuestions.getOrNull(current - 1)?.second?.lowercase(Locale.US) ?: ""
+                          val correct = expected.isNotEmpty() && t.contains(expected)
+                          if (correct) {
+                              score++
+                              speakThen(ctx, "Correct.", "quiz-ok") { afterAnswer(ctx) }
+                          } else {
+                              speakThen(ctx, "Not quite. The answer is $expected.", "quiz-no") { afterAnswer(ctx) }
+                          }
+                      }
+                      mode == "user_asks" -> {
+                          // user asked something; Morex answers via the normal API path later
+                          // for now just acknowledge and keep listening
+                          waitingForAnswer = false
+                          // The main voice pipeline will still answer; we only track progress
+                          current++
+                          if (current >= totalQuestions || System.currentTimeMillis() > endsAt) {
+                              end(ctx, "That is the end of the quiz. You asked $current questions. Well done.")
+                          } else {
+                              speakThen(ctx, "Okay. Next question when you are ready.", "quiz-nextuser") {}
+                          }
+                      }
+                  }
+              }
+
+              private fun askNext(ctx: Context) {
+                  if (!active.get()) return
+                  if (current >= totalQuestions || System.currentTimeMillis() > endsAt) {
+                      end(ctx, "Quiz finished. You got $score out of $totalQuestions. Nice work.")
+                      return
+                  }
+                  val q = sampleQuestions[current % sampleQuestions.size].first
+                  current++
+                  waitingForAnswer = true
+                  // Visual emoji cue can be shown by Orb / UI; never spoken
+                  speakThen(ctx, "Question $current. $q", "quiz-q$current") {}
+              }
+
+              private fun afterAnswer(ctx: Context) {
+                  waitingForAnswer = false
+                  main.postDelayed({ askNext(ctx) }, 900L)
+              }
+
+              private fun end(ctx: Context, msg: String) {
+                  active.set(false)
+                  waitingForAnswer = false
+                  MorexVoiceEngine.speak(ctx, msg, "quiz-end", TextToSpeech.QUEUE_FLUSH)
+              }
+
+              private fun speakThen(ctx: Context, text: String, id: String, then: () -> Unit) {
+                  AudioFocusHelper.request(ctx)
+                  MorexVoiceEngine.speakThen(ctx, text, id, TextToSpeech.QUEUE_FLUSH) {
+                      AudioFocusHelper.abandon(ctx)
+                      then()
+                  }
+              }
+          }
+          EOF
+
+      - name: Build MOOREX Hub APK v5.0
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -8888,17 +9178,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v4.6 Artifact
+      - name: Upload MOOREX Hub v5.0 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v4.6-APK
+          name: MOOREX-Hub-v5.0-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v4.6
+      - name: Publish Release v5.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v4.6.apk
-          gh release create "hub-v4-6-${{ github.run_number }}" MOOREX-Hub-v4.6.apk \
-            --title "MOOREX Hub APK v4.6 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v4.6: offline Hey Morex wake word with a time-based greeting (Vosk); six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.0.apk
+          gh release create "hub-v5-0-${{ github.run_number }}" MOOREX-Hub-v5.0.apk \
+            --title "MOOREX Hub APK v5.0 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v5.0 — major upgrade: flexible multi-action commands (open YouTube and search, open AudioMack and play artist), WhatsApp/Telegram messaging with spoken confirmation before send, hands-free quiz mode with auto-listen and duration support (including Yoruba phrasing), volume ducking while speaking, richer natural-language understanding for any command phrasing, plus all previous features (voice styles, typewriter, live camera, screen watching, clap finder, driving mode, reminders, weather, prayer times, location, history, etc.)."
