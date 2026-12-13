@@ -147,6 +147,8 @@ jobs:
               <uses-permission android:name="android.permission.CALL_PHONE" />
               <uses-permission android:name="android.permission.READ_PHONE_STATE" />
               <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+              <uses-permission android:name="android.permission.SEND_SMS" />
               <uses-permission android:name="android.permission.FLASHLIGHT" />
               <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
               <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
@@ -837,6 +839,14 @@ jobs:
 
                   if (sender.isBlank() && body.isBlank()) return
 
+                  // Skip notifications the chat app makes about itself, such as "WhatsApp" with "Checking for new messages"
+                  val senderLow = sender.lowercase(Locale.US)
+                  val bodyLow = body.lowercase(Locale.US)
+                  if (senderLow in setOf("whatsapp", "whatsapp business", "telegram", "messenger", "sms") ||
+                      bodyLow.contains("checking for new messages") || bodyLow.contains("whatsapp web") ||
+                      Regex("^\\d+ (new )?messages?( from \\d+ chats?)?$").containsMatchIn(bodyLow)
+                  ) return
+
                   val key = item.packageName + "|" + sender + "|" + body
                   if (key == lastKey && now - lastKeyAt < 30000L) return
                   lastKey = key
@@ -863,6 +873,8 @@ jobs:
                   IncomingMessageStore.latest = msgItem
                   if (getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("driving_mode", false)) {
                       handleDriving(msgItem, isGroup)
+                  } else if (getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("meeting_mode", false)) {
+                      handleMeeting(msgItem, isGroup)
                   } else if (!(getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("msg_quiet", false) && MorexExtras.inQuiet(this))) {
                       announce(msgItem)
                   }
@@ -890,6 +902,20 @@ jobs:
                       if (replied) text += " I told them you are driving."
                       ClapFinderMonitor.pauseFor(15000L)
                       MorexVoiceEngine.speak(this, text, "driving-" + System.nanoTime(), TextToSpeech.QUEUE_ADD)
+                  }
+              }
+
+              // Meeting mode: reply by itself (once per person every 30 minutes, never to groups) and stay quiet
+              private fun handleMeeting(m: IncomingMsgItem, isGroup: Boolean) {
+                  val sp = getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+                  val custom = (sp.getString("meeting_message", "") ?: "").trim()
+                  val msg = if (custom.isEmpty()) "I am in a meeting right now. I will reply as soon as I am free." else custom
+                  val key = "meet|" + m.appLabel + "|" + m.sender
+                  val now = System.currentTimeMillis()
+                  val last = autoRepliedAt[key] ?: 0L
+                  if (!isGroup && m.replyAction != null && now - last > 30L * 60L * 1000L) {
+                      val result = sendVoiceReply(this, msg)
+                      if (result.startsWith("Reply sent")) autoRepliedAt[key] = now
                   }
               }
 
@@ -1085,7 +1111,27 @@ jobs:
                   } else {
                       "someone"
                   }
-                  MorexVoiceEngine.speak(ctx, "Incoming call from $callerLabel.", queueMode = TextToSpeech.QUEUE_FLUSH)
+                  val say = "Incoming call from $callerLabel."
+                  val canAnswer = Build.VERSION.SDK_INT >= 26 &&
+                      ctx.getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("call_voice_answer", true) &&
+                      ContextCompat.checkSelfPermission(ctx, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+                  if (canAnswer) {
+                      MorexVoiceEngine.speakThen(ctx, "$say Say answer, or reject.", "call-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
+                          val ringing = try {
+                              (ctx.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager).callState == TelephonyManager.CALL_STATE_RINGING
+                          } catch (_: Exception) {
+                              true
+                          }
+                          if (ringing) {
+                              val i = android.content.Intent(ctx, VoiceActivity::class.java)
+                              i.putExtra("call_flow", true)
+                              i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                              try { ctx.startActivity(i) } catch (_: Exception) {}
+                          }
+                      }
+                  } else {
+                      MorexVoiceEngine.speak(ctx, say, queueMode = TextToSpeech.QUEUE_FLUSH)
+                  }
               }
 
               private fun lookupContactName(number: String): String? {
@@ -2105,6 +2151,7 @@ jobs:
                   return help(t)
                       ?: MorexV6.handle(ctx, raw, t)
                       ?: MorexV7.handle(ctx, raw, t)
+                      ?: MorexV8.handle(ctx, raw, t)
                       ?: MorexV5.handle(ctx, raw, t)
                       ?: CommandBrain.handle(ctx, raw)
                       ?: voiceChange(ctx, t)
@@ -3174,7 +3221,7 @@ jobs:
                   val glow = View(this)
                   glow.background = android.graphics.drawable.GradientDrawable(
                       android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
-                      intArrayOf(0xEE3D7BFF.toInt(), 0x663D7BFF, 0x003D7BFF))
+                      intArrayOf(0x556FA8FF, 0x226FA8FF, 0x006FA8FF))
                   glow.alpha = 0f
                   val mic = TextView(this)
                   mic.text = Emoji.e(0x1F3A4)
@@ -3185,7 +3232,7 @@ jobs:
                   circle.setColor(0xFF262626.toInt())
                   mic.background = circle
                   val bottom = android.widget.FrameLayout(this)
-                  bottom.addView(glow, android.widget.FrameLayout.LayoutParams(-1, -1))
+                  bottom.addView(glow, android.widget.FrameLayout.LayoutParams(-1, chatPx(44), android.view.Gravity.BOTTOM))
                   bottom.addView(mic, android.widget.FrameLayout.LayoutParams(chatPx(68), chatPx(68), android.view.Gravity.CENTER))
                   (orbView.parent as? android.view.ViewGroup)?.removeView(orbView)
                   root.addView(orbView, android.widget.LinearLayout.LayoutParams(chatPx(120), chatPx(120)).apply { gravity = android.view.Gravity.CENTER_HORIZONTAL; topMargin = chatPx(6) })
@@ -3225,6 +3272,17 @@ jobs:
 
               private fun chatUser(text: String, done: Boolean) {
                   if (chatBox == null || text.isBlank()) return
+                  if (done) {
+                      val nowU = android.os.SystemClock.uptimeMillis()
+                      if (text == lastUserLine && nowU - lastUserAt < 3000L) {
+                          val stale = chatMine
+                          if (stale != null) chatBox?.removeView(stale)
+                          chatMine = null
+                          return
+                      }
+                      lastUserLine = text
+                      lastUserAt = nowU
+                  }
                   val bubble = chatMine ?: chatBubble(true)
                   bubble.text = text
                   chatMine = if (done) null else bubble
@@ -3232,6 +3290,10 @@ jobs:
 
               private fun chatBot(spoken: String) {
                   if (chatBox == null) return
+                  val nowB = android.os.SystemClock.uptimeMillis()
+                  if (spoken == lastBotLine && nowB - lastBotAt < 2500L) return
+                  lastBotLine = spoken
+                  lastBotAt = nowB
                   chatMine = null
                   chatGlow?.alpha = 0f
                   val mark = when {
@@ -3258,6 +3320,7 @@ jobs:
               private var photoQuestion = ""
               private var photoRead = false
               private var replyFlow = false
+              private var callFlow = false
               private var shotFlow = false
               private var safetyFlow = false
               private var pendingScreenAct = ""
@@ -3361,6 +3424,7 @@ jobs:
                   shotFlow = intent?.getBooleanExtra("shot_flow", false) == true
                   safetyFlow = intent?.getBooleanExtra("safety_flow", false) == true
                   replyFlow = intent?.getBooleanExtra("reply_flow", false) == true
+                  callFlow = intent?.getBooleanExtra("call_flow", false) == true
 
                   val bg = android.graphics.drawable.GradientDrawable(
                       android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
@@ -3470,6 +3534,11 @@ jobs:
 
               private fun beginSession() {
                   if (finished) return
+                  if (callFlow) {
+                      stage = 7
+                      startListening()
+                      return
+                  }
                   if (replyFlow) {
                       stage = 1
                       startListening()
@@ -3519,7 +3588,7 @@ jobs:
                       }
                       override fun onBeginningOfSpeech() {}
                       override fun onRmsChanged(rmsdB: Float) {
-                          chatGlow?.alpha = ((rmsdB + 2f) / 10f).coerceIn(0.25f, 1f)
+                          chatGlow?.alpha = ((rmsdB + 2f) / 20f).coerceIn(0.1f, 0.4f)
                           val lv = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                           if (lv > orbView.level) orbView.level = lv
                       }
@@ -3527,15 +3596,7 @@ jobs:
                       override fun onEndOfSpeech() {}
                       override fun onError(error: Int) {
                           if (gen != listenGen || finished) return
-                          Diag.note(this@VoiceActivity, "listen error " + error + " (stage " + stage + ") after " + (android.os.SystemClock.uptimeMillis() - listenStartAt) + " ms")
-                          if ((error == 1 || error == 2 || error == 3 || error == 5 || error == 6 || error == 7 || error == 8) &&
-                              stage == 0 && !waiting && held.isEmpty() && !(quiz?.active ?: false) && quickRetries < 3 &&
-                              android.os.SystemClock.uptimeMillis() - listenStartAt < 2500L
-                          ) {
-                              quickRetries++
-                              handler.postDelayed({ if (!finished) startListening(true) }, 500L)
-                              return
-                          }
+                          Diag.note(this@VoiceActivity, "listen error " + error + " (stage " + stage + ")")
                           val qzE = quiz
                           if (qzE != null && qzE.active) {
                               qzE.onSilence()
@@ -3585,10 +3646,15 @@ jobs:
                       }
                       override fun onResults(results: Bundle?) {
                           if (gen != listenGen || finished) return
-                          quickRetries = 0
+                          if (gen == lastResultGen) return
+                          lastResultGen = gen
                           val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                           val qz = quiz
-                          if (qz != null && qz.active) chatUser(text, true)
+                          if (qz != null && qz.active) {
+                              chatUser(text, true)
+                              chatDoneGen = gen
+                              Diag.note(this@VoiceActivity, "quiz heard: " + text.take(50))
+                          }
                           if (qz != null && qz.active) {
                               heardView.visibility = android.view.View.GONE
                               qz.onHeard(text)
@@ -3604,6 +3670,10 @@ jobs:
                           }
                           if (stage == 5) {
                               handleMinutes(text)
+                              return
+                          }
+                          if (stage == 7) {
+                              handleCallAnswer(text)
                               return
                           }
                           if (stage == 1) {
@@ -3635,7 +3705,7 @@ jobs:
                               val qzP = quiz
                               if ((qzP != null && qzP.active) || stage == 6) {
                                   heardView.text = Emoji.e(0x1F3A4) + " " + p
-                                  chatUser(p, false)
+                                  if (gen != chatDoneGen) chatUser(p, false)
                                   heardView.visibility = android.view.View.VISIBLE
                                   return
                               }
@@ -3662,17 +3732,7 @@ jobs:
                       putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
                       putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
                   }
-                  listenStartAt = android.os.SystemClock.uptimeMillis()
-                  handler.postDelayed({
-                      if (gen == listenGen && !finished) {
-                          try {
-                              r.startListening(i)
-                          } catch (e: Exception) {
-                              Diag.note(this, "startListening failed: " + e.message)
-                              sayAndFinish("Sorry, the microphone could not start.")
-                          }
-                      }
-                  }, if (silent) 0L else 250L)
+                  r.startListening(i)
               }
 
               private fun handleLocalCommand(raw: String): Boolean {
@@ -3806,6 +3866,21 @@ jobs:
                   }
                   ScreenCaptureService.startWithProjection(this, code, data, pendingScreenAct, pendingScreenQ)
                   finishQuiet()
+              }
+
+              // The caller was announced and Morex asked: answer or reject?
+              private fun handleCallAnswer(text: String) {
+                  stage = 0
+                  val t = text.lowercase(Locale.US)
+                  val reject = Regex("\\b(reject|decline|no|ignore|cut|drop|end|hang)\\b").containsMatchIn(t)
+                  val answer = Regex("\\b(answer|accept|pick|yes|yeah|receive)\\b").containsMatchIn(t)
+                  if (answer && !reject) {
+                      if (MorexCalls.answer(this)) finishQuiet() else sayAndFinish("I could not answer. Please allow phone permission for Morex in settings.")
+                  } else if (reject) {
+                      if (MorexCalls.reject(this)) finishQuiet() else sayAndFinish("I could not reject the call on this phone.")
+                  } else {
+                      finishQuiet()
+                  }
               }
 
               private fun handleShotYesNo(text: String) {
@@ -4550,8 +4625,12 @@ jobs:
               private var beepMuted = false
               private var tickRunnable: Runnable? = null
               private var retriedOnce = false
-              private var listenStartAt = 0L
-              private var quickRetries = 0
+              private var lastBotLine = ""
+              private var lastBotAt = 0L
+              private var lastUserLine = ""
+              private var lastUserAt = 0L
+              private var chatDoneGen = -1
+              private var lastResultGen = -1
 
               private val minuteWords = mapOf(
                   "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "seven" to 7,
@@ -4835,6 +4914,8 @@ jobs:
               // Closes the screen after the voice finished, but only once the text has finished typing too.
               // ---- v5.3: hands-free quiz ----
               private fun startQuiz(topic: String?) {
+                  if (quiz?.active == true) return
+                  quiz?.abort()
                   held.setLength(0)
                   stage = 0
                   window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -4851,6 +4932,7 @@ jobs:
 
                   override fun say(spoken: String, then: () -> Unit) {
                       if (finished) return
+                      Diag.note(this@VoiceActivity, "quiz says: " + spoken.take(50))
                       chatBot(spoken)
                       orbView.mode = 3
                       MorexVoiceEngine.speakThen(this@VoiceActivity, Emoji.strip(spoken), "quiz-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
@@ -4875,7 +4957,7 @@ jobs:
 
                   override fun listen() {
                       if (finished) return
-                      chatGlow?.alpha = 0.25f
+                      chatGlow?.alpha = 0.1f
                       setBeepMuted(true)
                       startListening(silent = true)
                       handler.postDelayed({ setBeepMuted(false) }, 700L)
@@ -5761,7 +5843,8 @@ jobs:
                           Manifest.permission.READ_CALL_LOG,
                           Manifest.permission.READ_CONTACTS,
                           Manifest.permission.CALL_PHONE,
-                          Manifest.permission.POST_NOTIFICATIONS
+                          Manifest.permission.POST_NOTIFICATIONS,
+                          Manifest.permission.ANSWER_PHONE_CALLS
                       )
                   )
               }
@@ -6205,6 +6288,14 @@ jobs:
                   button("All app permissions") {
                       open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
                   }
+
+                  section("Calls, meetings and extras")
+                  toggle("Offer to answer or reject calls by voice", "call_voice_answer", true)
+                  toggle("Meeting mode (quiet phone, auto-reply to messages)", "meeting_mode", false)
+                  editBox("Meeting auto-reply message", "meeting_message", "I am in a meeting right now. I will reply as soon as I am free.")
+                  editBox("Emergency numbers (separate with commas)", "emergency_numbers", "")
+                  editBox("Airtime balance code (leave empty for automatic)", "ussd_airtime", "")
+                  editBox("Data balance code (leave empty for automatic)", "ussd_data", "")
 
                   section("Troubleshooting")
                   note("If Morex closes by itself or says it did not hear you, tap the first button, then send me what it shows.")
@@ -8148,6 +8239,434 @@ jobs:
                       }
                       old?.uncaughtException(t, e)
                   }
+              }
+          }
+          EOF
+
+      - name: Write MorexV8.kt (routines, calls, emergency, meeting mode and more)
+        run: |
+          cat > app/src/main/java/com/olamoore/morex/MorexV8.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.Manifest
+          import android.app.AlarmManager
+          import android.app.NotificationManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.CallLog
+          import android.telecom.TelecomManager
+          import android.telephony.SmsManager
+          import android.telephony.TelephonyManager
+          import android.view.KeyEvent
+          import androidx.core.content.ContextCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+
+          // Answer or reject a ringing call.
+          object MorexCalls {
+              private fun allowed(ctx: Context): Boolean {
+                  return Build.VERSION.SDK_INT >= 26 &&
+                      ContextCompat.checkSelfPermission(ctx, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+              }
+
+              fun answer(ctx: Context): Boolean {
+                  if (!allowed(ctx)) return false
+                  return try {
+                      (ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).acceptRingingCall()
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              fun reject(ctx: Context): Boolean {
+                  if (Build.VERSION.SDK_INT < 28 || !allowed(ctx)) return false
+                  return try {
+                      (ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).endCall()
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+          }
+
+          object MorexV8 {
+              private val main = Handler(Looper.getMainLooper())
+              private var sleepTask: Runnable? = null
+              private var quietTask: Runnable? = null
+              private val months = listOf("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december")
+              private val monthRe = months.joinToString("|")
+
+              private fun sp(ctx: Context) = ctx.applicationContext.getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
+              private fun r(s: String) = CmdResult(s)
+              private fun clock(ms: Long): String = SimpleDateFormat("h:mm a", Locale.US).format(Date(ms))
+              private fun money(x: Double): String = if (x % 1.0 == 0.0) x.toLong().toString() else String.format(Locale.US, "%.2f", x)
+              private fun granted(ctx: Context, p: String) = ContextCompat.checkSelfPermission(ctx, p) == PackageManager.PERMISSION_GRANTED
+
+              private fun nextAlarmText(ctx: Context): String {
+                  return try {
+                      val a = (ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager).nextAlarmClock
+                      if (a == null) "You have no alarm set." else "Your next alarm is at " + clock(a.triggerTime) + "."
+                  } catch (_: Exception) {
+                      ""
+                  }
+              }
+
+              private fun dnd(ctx: Context, on: Boolean): Boolean {
+                  return try {
+                      val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (nm.isNotificationPolicyAccessGranted) {
+                          nm.setInterruptionFilter(if (on) NotificationManager.INTERRUPTION_FILTER_PRIORITY else NotificationManager.INTERRUPTION_FILTER_ALL)
+                          true
+                      } else {
+                          false
+                      }
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              private fun ringer(ctx: Context, mode: Int): Boolean {
+                  return try {
+                      (ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode = mode
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              private fun pauseMusic(ctx: Context) {
+                  try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                      am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun minutesOf(num: String, unit: String): Int {
+                  val n = num.toIntOrNull() ?: 0
+                  return (if (unit.startsWith("h")) n * 60 else n).coerceIn(0, 720)
+              }
+
+              // 1 ---- routines
+              private fun night(ctx: Context): CmdResult {
+                  val d = dnd(ctx, true)
+                  if (!d) ringer(ctx, AudioManager.RINGER_MODE_VIBRATE)
+                  return r("Night routine on. " + (if (d) "Do Not Disturb is on. " else "Your phone is on vibrate. ") + nextAlarmText(ctx) + " Sleep well.")
+              }
+
+              private fun morning(ctx: Context): CmdResult {
+                  dnd(ctx, false)
+                  ringer(ctx, AudioManager.RINGER_MODE_NORMAL)
+                  return MorexExtras.handle(ctx, "good morning", "good morning") ?: r("Good morning. Your phone is back to normal.")
+              }
+
+              // 4 ---- meeting mode
+              private fun meeting(ctx: Context, on: Boolean): CmdResult {
+                  sp(ctx).edit().putBoolean("meeting_mode", on).apply()
+                  if (on) {
+                      if (!dnd(ctx, true)) ringer(ctx, AudioManager.RINGER_MODE_VIBRATE)
+                  } else {
+                      dnd(ctx, false)
+                      ringer(ctx, AudioManager.RINGER_MODE_NORMAL)
+                  }
+                  return r(if (on) "Meeting mode is on. I will not read messages aloud, and I will tell people you are in a meeting." else "Meeting mode is off. Welcome back.")
+              }
+
+              // 3 ---- airtime and data balance
+              private fun ussd(ctx: Context, data: Boolean): CmdResult {
+                  var code = (sp(ctx).getString(if (data) "ussd_data" else "ussd_airtime", "") ?: "").trim()
+                  if (code.isEmpty()) {
+                      val op = try {
+                          (ctx.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager).networkOperatorName.lowercase(Locale.US)
+                      } catch (_: Exception) {
+                          ""
+                      }
+                      code = when {
+                          op.contains("mtn") -> if (data) "*131*4#" else "*556#"
+                          op.contains("airtel") -> if (data) "*140#" else "*123#"
+                          op.contains("glo") -> if (data) "*127*0#" else "*124#"
+                          op.contains("9mobile") || op.contains("etisalat") -> if (data) "*228#" else "*232#"
+                          else -> ""
+                      }
+                  }
+                  if (code.isEmpty()) return r("I could not tell your network. Open MOOREX Settings and type your balance code there.")
+                  val i = Intent(if (granted(ctx, Manifest.permission.CALL_PHONE)) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(code)))
+                  return CmdResult("Checking your " + (if (data) "data" else "airtime") + " balance. The answer will show on the screen.", i)
+              }
+
+              // 6 ---- call back the last missed call
+              private fun callBack(ctx: Context): CmdResult {
+                  if (!granted(ctx, Manifest.permission.READ_CALL_LOG)) {
+                      return CmdResult("I need permission to read your call log.", null, arrayOf(Manifest.permission.READ_CALL_LOG))
+                  }
+                  var number = ""
+                  var name = ""
+                  try {
+                      ctx.contentResolver.query(
+                          CallLog.Calls.CONTENT_URI,
+                          arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME),
+                          CallLog.Calls.TYPE + "=?",
+                          arrayOf(CallLog.Calls.MISSED_TYPE.toString()),
+                          CallLog.Calls.DATE + " DESC"
+                      )?.use { c ->
+                          if (c.moveToFirst()) {
+                              number = c.getString(0) ?: ""
+                              name = c.getString(1) ?: ""
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
+                  if (number.isBlank()) return r("You have no missed calls to call back.")
+                  val label = if (name.isNotBlank()) name else number
+                  val i = Intent(if (granted(ctx, Manifest.permission.CALL_PHONE)) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(number)))
+                  return CmdResult("Calling back $label.", i)
+              }
+
+              // 5 ---- emergency message
+              private fun numbers(ctx: Context): List<String> {
+                  return (sp(ctx).getString("emergency_numbers", "") ?: "")
+                      .split(",", ";", " ")
+                      .map { x -> x.filter { c -> c.isDigit() || c == '+' } }
+                      .filter { it.length >= 7 }
+                      .distinct()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun smsManager(ctx: Context): SmsManager {
+                  return if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
+              }
+
+              private fun emergency(ctx: Context): CmdResult {
+                  val nums = numbers(ctx)
+                  if (nums.isEmpty()) return r("You have not saved an emergency number yet. Say save emergency number, then the number. Or type them in MOOREX Settings.")
+                  if (!granted(ctx, Manifest.permission.SEND_SMS)) {
+                      return CmdResult("I need permission to send text messages.", null, arrayOf(Manifest.permission.SEND_SMS))
+                  }
+                  return CmdResult("Sending your emergency message. Please wait.", task = {
+                      val loc = try { DeviceCommands.freshLocation(ctx) } catch (_: Exception) { null }
+                      var msg = "EMERGENCY! I need help. Please call me now."
+                      if (loc != null) msg += " My location: https://maps.google.com/?q=" + loc.latitude + "," + loc.longitude
+                      var sent = 0
+                      for (n in nums) {
+                          try {
+                              val sm = smsManager(ctx)
+                              sm.sendMultipartTextMessage(n, null, sm.divideMessage(msg), null, null)
+                              sent++
+                          } catch (_: Exception) {
+                          }
+                      }
+                      if (sent > 0) {
+                          "Emergency message sent to " + sent + (if (sent == 1) " contact" else " contacts") +
+                              (if (loc == null) ". I could not get your location." else ".")
+                      } else {
+                          "Sorry, I could not send the message."
+                      }
+                  })
+              }
+
+              // 9 ---- birthdays
+              private fun bdayPrefs(ctx: Context) = ctx.applicationContext.getSharedPreferences("morex_birthdays", Context.MODE_PRIVATE)
+
+              private fun bdays(ctx: Context): JSONObject {
+                  return try { JSONObject(bdayPrefs(ctx).getString("all", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+              }
+
+              private fun dayKey(text: String): String? {
+                  val x = text.replace(Regex("(\\d)(?:st|nd|rd|th)"), "\$1")
+                  val a = Regex("(" + monthRe + ") (\\d{1,2})").find(x)
+                  val b = Regex("(\\d{1,2}) (?:of )?(" + monthRe + ")").find(x)
+                  val month: Int
+                  val day: Int
+                  if (a != null) {
+                      month = months.indexOf(a.groupValues[1]) + 1
+                      day = a.groupValues[2].toInt()
+                  } else if (b != null) {
+                      month = months.indexOf(b.groupValues[2]) + 1
+                      day = b.groupValues[1].toInt()
+                  } else {
+                      return null
+                  }
+                  if (day < 1 || day > 31) return null
+                  return month.toString() + "-" + day
+              }
+
+              private fun dayWords(key: String): String {
+                  val p = key.split("-")
+                  return months[p[0].toInt() - 1].replaceFirstChar { it.uppercase() } + " " + p[1]
+              }
+
+              private fun cap(s: String) = s.trim().replaceFirstChar { it.uppercase() }
+
+              // 10 ---- spending notes
+              private fun spendPrefs(ctx: Context) = ctx.applicationContext.getSharedPreferences("morex_spend", Context.MODE_PRIVATE)
+
+              private fun spendList(ctx: Context): JSONArray {
+                  return try { JSONArray(spendPrefs(ctx).getString("list", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
+              }
+
+              fun handle(ctx: Context, raw: String, t: String): CmdResult? {
+                  val s = t.replace(Regex("^(?:(?:can|could|will) you |please |abeg |oya |hey |okay |ok |morex |moorex )+"), "").removeSuffix(" please").trim()
+                  fun g(p: String): List<String>? = Regex(p).matchEntire(s)?.groupValues
+
+                  // 1 routines
+                  if (s in setOf("night routine", "start night routine", "start my night routine", "run night routine", "i am going to sleep", "i'm going to sleep", "i am going to bed", "i'm going to bed")) return night(ctx)
+                  if (s in setOf("morning routine", "start morning routine", "start my morning routine", "run morning routine", "wake up routine")) return morning(ctx)
+
+                  // 4 meeting mode
+                  if (g("(?:turn on |start |switch on |enable )?meeting mode(?: on)?") != null || s in setOf("i am in a meeting", "i'm in a meeting", "i am in a meeting now")) return meeting(ctx, true)
+                  if (g("(?:turn off |stop |switch off |end |disable )meeting mode|meeting mode off") != null ||
+                      s in setOf("meeting is over", "the meeting is over", "i am out of the meeting", "i'm out of the meeting")) return meeting(ctx, false)
+
+                  // 3 airtime and data
+                  if (Regex("^(?:check |what is |what's |show )?(?:my )?(?:airtime|credit)(?: balance)?$|^(?:check|what is|what's) my balance$").containsMatchIn(s)) return ussd(ctx, false)
+                  if (Regex("^(?:check |what is |what's |show )?my data(?: balance| plan| left| remaining)?$|^how much data (?:do i have|is left)(?: left)?$").containsMatchIn(s)) return ussd(ctx, true)
+
+                  // 6 call back
+                  if (s in setOf("call back", "call back the last missed call", "call back my last missed call", "call my last missed call", "return the missed call", "return my missed call")) return callBack(ctx)
+
+                  // 5 emergency
+                  if (s in setOf("emergency", "send emergency message", "send an emergency message", "send emergency alert", "i am in danger", "i'm in danger", "emergency help", "sos")) return emergency(ctx)
+                  g("save emergency (?:number|contact) (.+)")?.let { m ->
+                      val n = m[1].filter { it.isDigit() || it == '+' }
+                      if (n.length < 7) return r("I did not catch a full number. Please say it again, digit by digit.")
+                      val all = numbers(ctx).toMutableList()
+                      if (!all.contains(n)) all.add(n)
+                      sp(ctx).edit().putString("emergency_numbers", all.joinToString(",")).apply()
+                      return r("Saved. You now have " + all.size + (if (all.size == 1) " emergency number." else " emergency numbers."))
+                  }
+                  if (s in setOf("clear emergency numbers", "delete emergency numbers", "clear emergency contacts")) {
+                      sp(ctx).edit().remove("emergency_numbers").apply()
+                      return r("Your emergency numbers are cleared.")
+                  }
+                  if (s in setOf("call my emergency contact", "call emergency contact", "call my emergency number")) {
+                      val n = numbers(ctx).firstOrNull() ?: return r("You have not saved an emergency number yet.")
+                      val i = Intent(if (granted(ctx, Manifest.permission.CALL_PHONE)) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(n)))
+                      return CmdResult("Calling your emergency contact.", i)
+                  }
+
+                  // 7 music sleep timer
+                  g("(?:set (?:a )?)?sleep timer(?: for)? (\\d{1,3}) (minutes?|mins?|hours?|hrs?)|(?:stop|pause) (?:the )?(?:music|song) (?:in|after) (\\d{1,3}) (minutes?|mins?|hours?|hrs?)")?.let { m ->
+                      val mins = if (m[1].isNotEmpty()) minutesOf(m[1], m[2]) else minutesOf(m[3], m[4])
+                      if (mins <= 0) return r("Please give me a time between 1 minute and 12 hours.")
+                      val app = ctx.applicationContext
+                      sleepTask?.let { main.removeCallbacks(it) }
+                      val task = Runnable {
+                          pauseMusic(app)
+                          sleepTask = null
+                      }
+                      sleepTask = task
+                      main.postDelayed(task, mins * 60000L)
+                      return r("Okay. I will pause the music in " + (if (mins == 1) "1 minute." else "$mins minutes."))
+                  }
+                  if (s in setOf("cancel sleep timer", "cancel the sleep timer", "stop sleep timer")) {
+                      sleepTask?.let { main.removeCallbacks(it) }
+                      sleepTask = null
+                      return r("The sleep timer is cancelled.")
+                  }
+
+                  // 8 quiet for a while
+                  g("(?:silence my phone|mute my phone|go quiet|go silent|put my phone on (?:silent|vibrate)|quiet|silent|vibrate) for (\\d{1,3}|an|half an) (minutes?|mins?|hours?|hrs?)")?.let { m ->
+                      val mins = when (m[1]) {
+                          "an" -> 60
+                          "half an" -> 30
+                          else -> minutesOf(m[1], m[2])
+                      }
+                      if (mins <= 0) return r("Please give me a time between 1 minute and 12 hours.")
+                      if (!ringer(ctx, AudioManager.RINGER_MODE_VIBRATE)) return r("Sorry, Android would not let me change the sound mode.")
+                      val app = ctx.applicationContext
+                      quietTask?.let { main.removeCallbacks(it) }
+                      val task = Runnable {
+                          ringer(app, AudioManager.RINGER_MODE_NORMAL)
+                          quietTask = null
+                      }
+                      quietTask = task
+                      main.postDelayed(task, mins * 60000L)
+                      return r("Your phone is on vibrate for " + (if (mins == 1) "1 minute." else "$mins minutes."))
+                  }
+
+                  // 9 birthdays
+                  g("(?:remember|save|add) (.+?)'?s birthday (?:is )?(?:on )?(.+)")?.let { m ->
+                      val key = dayKey(m[2]) ?: return r("I did not get the date. Say, for example, remember Ada's birthday is March 5.")
+                      val all = bdays(ctx)
+                      all.put(cap(m[1]), key)
+                      bdayPrefs(ctx).edit().putString("all", all.toString()).apply()
+                      return r("Saved. " + cap(m[1]) + "'s birthday is " + dayWords(key) + ".")
+                  }
+                  if (s in setOf("whose birthday is today", "who has a birthday today", "any birthdays today", "is there a birthday today", "birthdays today")) {
+                      val c = Calendar.getInstance()
+                      val today = (c.get(Calendar.MONTH) + 1).toString() + "-" + c.get(Calendar.DAY_OF_MONTH)
+                      val all = bdays(ctx)
+                      val who = all.keys().asSequence().filter { all.optString(it) == today }.toList()
+                      return r(if (who.isEmpty()) "Nobody on your list has a birthday today." else "Today is the birthday of " + who.joinToString(" and ") + ".")
+                  }
+                  g("when is (.+?)'?s birthday")?.let { m ->
+                      val all = bdays(ctx)
+                      val hit = all.keys().asSequence().firstOrNull { it.lowercase(Locale.US).contains(m[1].trim()) }
+                      return r(if (hit == null) "I do not have a birthday saved for " + m[1] + "." else hit + "'s birthday is " + dayWords(all.optString(hit)) + ".")
+                  }
+                  if (s in setOf("list birthdays", "list my birthdays", "show birthdays", "show my birthdays")) {
+                      val all = bdays(ctx)
+                      val parts = all.keys().asSequence().map { it + ", " + dayWords(all.optString(it)) }.toList()
+                      return r(if (parts.isEmpty()) "You have no birthdays saved." else "Your birthdays. " + parts.joinToString(". ") + ".")
+                  }
+
+                  // 10 spending notes
+                  g("i (?:spent|paid) ([\\d,]+(?:\\.\\d+)?)(?: naira)?(?: (?:on|for) (.+))?")?.let { m ->
+                      val amt = m[1].replace(",", "").toDoubleOrNull()
+                      if (amt == null || amt <= 0.0) return r("I did not catch the amount.")
+                      val list = spendList(ctx)
+                      list.put(JSONObject().put("t", System.currentTimeMillis()).put("a", amt).put("n", m[2]))
+                      val keep = JSONArray()
+                      val start = if (list.length() > 500) list.length() - 500 else 0
+                      for (k in start until list.length()) keep.put(list.get(k))
+                      spendPrefs(ctx).edit().putString("list", keep.toString()).apply()
+                      return r("Noted. " + money(amt) + " naira" + (if (m[2].isNotBlank()) " on " + m[2] else "") + ".")
+                  }
+                  g("(?:how much (?:did i|have i) spen[dt]|what did i spend|my spending)( today| yesterday| this week| this month)?")?.let { m ->
+                      val cal = Calendar.getInstance()
+                      cal.set(Calendar.HOUR_OF_DAY, 0)
+                      cal.set(Calendar.MINUTE, 0)
+                      cal.set(Calendar.SECOND, 0)
+                      cal.set(Calendar.MILLISECOND, 0)
+                      val dayStart = cal.timeInMillis
+                      val label = m[1].trim().ifEmpty { "today" }
+                      val from: Long
+                      val to: Long
+                      when (label) {
+                          "yesterday" -> { from = dayStart - 86400000L; to = dayStart }
+                          "this week" -> { from = dayStart - 6 * 86400000L; to = Long.MAX_VALUE }
+                          "this month" -> { cal.set(Calendar.DAY_OF_MONTH, 1); from = cal.timeInMillis; to = Long.MAX_VALUE }
+                          else -> { from = dayStart; to = Long.MAX_VALUE }
+                      }
+                      val list = spendList(ctx)
+                      var total = 0.0
+                      var count = 0
+                      for (k in 0 until list.length()) {
+                          val o = list.optJSONObject(k) ?: continue
+                          val at = o.optLong("t")
+                          if (at >= from && at < to) {
+                              total += o.optDouble("a")
+                              count++
+                          }
+                      }
+                      return r(if (count == 0) "You have not noted any spending " + label + "." else "You spent " + money(total) + " naira " + label + ", in " + count + (if (count == 1) " note." else " notes."))
+                  }
+                  if (s in setOf("clear my spending", "delete my spending", "reset my spending")) {
+                      spendPrefs(ctx).edit().clear().apply()
+                      return r("Your spending notes are cleared.")
+                  }
+                  return null
               }
           }
           EOF
