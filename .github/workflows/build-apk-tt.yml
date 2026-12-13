@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v5.0
+name: Build MOOREX Hub APK v5.2
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 50
-                  versionName = "5.0"
+                  versionCode = 52
+                  versionName = "5.2"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -120,6 +120,7 @@ jobs:
               implementation("androidx.camera:camera-lifecycle:1.3.4")
               implementation("androidx.camera:camera-view:1.3.4")
               implementation("com.google.guava:guava:32.1.3-android")
+              implementation("com.google.android.gms:play-services-location:21.3.0")
           }
           EOF
 
@@ -1453,7 +1454,7 @@ jobs:
                       PendingIntent.getService(this, 79, drivingIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v5.0 Ready")
+                      .setContentTitle("MOOREX AI Hub v5.2 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -2093,6 +2094,7 @@ jobs:
                   if (t.isEmpty()) return null
 
                   return help(t)
+                      ?: MorexV6.handle(ctx, raw, t)
                       ?: MorexV5.handle(ctx, raw, t)
                       ?: CommandBrain.handle(ctx, raw)
                       ?: voiceChange(ctx, t)
@@ -2163,7 +2165,8 @@ jobs:
                   var best: Location? = null
                   for (prov in lm.getProviders(true)) {
                       val l = (try { lm.getLastKnownLocation(prov) } catch (_: Exception) { null }) ?: continue
-                      if (best == null || l.accuracy < best.accuracy) best = l
+                      fun score(x: Location) = x.accuracy + (System.currentTimeMillis() - x.time) / 1000f
+                      if (best == null || score(l) < score(best)) best = l
                   }
                   return best
               }
@@ -2186,6 +2189,15 @@ jobs:
               @SuppressLint("MissingPermission")
               internal fun freshLocation(ctx: Context): Location? {
                   if (!hasLocationPermission(ctx)) return null
+                  try {
+                      val req = com.google.android.gms.location.CurrentLocationRequest.Builder()
+                          .setPriority(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY)
+                          .setMaxUpdateAgeMillis(5000L).setDurationMillis(20000L).build()
+                      val client = com.google.android.gms.location.LocationServices.getFusedLocationProviderClient(ctx)
+                      val f = com.google.android.gms.tasks.Tasks.await(client.getCurrentLocation(req, null), 22, java.util.concurrent.TimeUnit.SECONDS)
+                      if (f != null) return f
+                  } catch (_: Exception) {
+                  }
                   val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
                   val fine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                   val tries = ArrayList<Pair<String, Long>>()
@@ -2213,7 +2225,7 @@ jobs:
                   return best ?: bestLocation(ctx)
               }
 
-              private fun describeLocation(ctx: Context): String {
+              internal fun describeLocation(ctx: Context): String {
                   val loc = freshLocation(ctx)
                       ?: return "I could not get your position. Please turn on location in your phone settings, and try again outside or near a window."
                   val meters = Math.round(loc.accuracy)
@@ -2224,7 +2236,7 @@ jobs:
                       val a = if (list != null && list.isNotEmpty()) list[0] else null
                       if (a != null) {
                           val parts = listOf(a.thoroughfare, a.subLocality, a.locality, a.adminArea).filter { !it.isNullOrBlank() }.distinct()
-                          place = if (parts.isNotEmpty()) parts.joinToString(", ") else a.getAddressLine(0)
+                          place = a.getAddressLine(0) ?: parts.joinToString(", ")
                       }
                   } catch (_: Exception) {
                   }
@@ -3244,7 +3256,7 @@ jobs:
 
                   val bg = android.graphics.drawable.GradientDrawable(
                       android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                      intArrayOf(0xD9050914.toInt(), 0xD9140B33.toInt(), 0xD9062A33.toInt())
+                      intArrayOf(0xF2030612.toInt(), 0xF20A0F24.toInt(), 0xF2030612.toInt())
                   )
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -3261,7 +3273,7 @@ jobs:
                   }
 
                   val badge = TextView(this).apply {
-                      text = "\u2726  MOOREX  \u00B7  v5.0"
+                      text = "\u2726  MOOREX  \u00B7  v5.2"
                       setTextColor(0xFF7FE9D4.toInt())
                       textSize = 12f
                       letterSpacing = 0.18f
@@ -3289,18 +3301,14 @@ jobs:
                   ))
 
                   orbView = OrbView(this)
-                  root.addView(orbView, LinearLayout.LayoutParams(dp(170), dp(170)))
+                  root.addView(orbView, LinearLayout.LayoutParams(dp(230), dp(230)))
 
                   label = TextView(this).apply {
                       setTextColor(Color.WHITE)
-                      textSize = 18f
+                      textSize = 22f
                       gravity = Gravity.CENTER
-                      setPadding(dp(22), dp(16), dp(22), dp(16))
-                      background = android.graphics.drawable.GradientDrawable().apply {
-                          cornerRadius = dp(22).toFloat()
-                          setColor(0x26FFFFFF)
-                          setStroke(dp(1), 0x40FFFFFF)
-                      }
+                      setLineSpacing(0f, 1.15f)
+                      setPadding(dp(26), dp(10), dp(26), dp(10))
                   }
                   root.addView(label, LinearLayout.LayoutParams(
                       LinearLayout.LayoutParams.MATCH_PARENT,
@@ -3328,6 +3336,22 @@ jobs:
                       LinearLayout.LayoutParams.WRAP_CONTENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
                   ).apply { topMargin = dp(6) })
+
+                  val endBtn = TextView(this).apply {
+                      text = "End"
+                      setTextColor(Color.WHITE)
+                      textSize = 15f
+                      gravity = Gravity.CENTER
+                      background = android.graphics.drawable.GradientDrawable().apply {
+                          cornerRadius = dp(30).toFloat()
+                          setColor(0xFFD93A3A.toInt())
+                      }
+                      setOnClickListener {
+                          MorexVoiceEngine.stop()
+                          finishQuiet()
+                      }
+                  }
+                  root.addView(endBtn, LinearLayout.LayoutParams(dp(110), dp(52)).apply { topMargin = dp(28) })
 
                   setContentView(root)
                   duckOthers()
@@ -4691,7 +4715,7 @@ jobs:
               }
 
               // Closes the screen after the voice finished, but only once the text has finished typing too.
-              // ---- v5.0: hands-free quiz ----
+              // ---- v5.2: hands-free quiz ----
               private fun startQuiz(topic: String?) {
                   held.setLength(0)
                   stage = 0
@@ -4721,7 +4745,8 @@ jobs:
                       quizStatus.text = status
                       quizStatus.visibility = if (status.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                       Typewriter.cancel(label)
-                      label.text = text
+                      label.text = ""
+                      Typewriter.type(label, text)
                   }
 
                   override fun listen() {
@@ -4741,7 +4766,7 @@ jobs:
                   }
               }
 
-              // ---- v5.0: a message is read back and only sent after you confirm it ----
+              // ---- v5.2: a message is read back and only sent after you confirm it ----
               private fun startMsgFlow(p: MsgPending) {
                   msgPending = p
                   p.retries = 0
@@ -4865,7 +4890,7 @@ jobs:
                   MorexVoiceEngine.speak(this, say, "open")
               }
 
-              // ---- v5.0: other sounds get quieter (or pause) while the Morex screen is open ----
+              // ---- v5.2: other sounds get quieter (or pause) while the Morex screen is open ----
               @Suppress("DEPRECATION")
               private fun duckOthers() {
                   if (ducking) return
@@ -5985,7 +6010,7 @@ jobs:
                   toggle("Read messages aloud while driving", "driving_read", true)
                   editBox("Auto-reply message", "driving_message", "I am driving right now and cannot reply. I will get back to you as soon as I arrive.")
 
-                  section("Assistant and v5.0")
+                  section("Assistant and v5.2")
                   note("To open Morex when you press and hold the home button: Phone Settings > Apps > Default apps > Digital assistant app > Morex. You can also say: set Morex as my assistant.")
                   button("Open assistant settings") { open(Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS)) }
                   toggle("Show emojis on screen (they are never spoken)", "emoji_on", true)
@@ -6809,7 +6834,7 @@ jobs:
               }
           }
           EOF
-      - name: Write v5.0 assistant button, brain, quiz, emoji and extras
+      - name: Write v5.2 assistant button, brain, quiz, emoji and extras
         run: |
           set -e
       - name: Unpack bundled Kotlin sources
@@ -7483,7 +7508,163 @@ jobs:
           B64
           ls app/src/main/java/com/olamoore/morex | wc -l
 
-      - name: Build MOOREX Hub APK v5.0
+      - name: Write MorexV6.kt (location fix and 40 features)
+        run: |
+          cat > app/src/main/java/com/olamoore/morex/MorexV6.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.content.*
+          import android.location.Location
+          import android.net.Uri
+          import java.util.Locale
+
+          object MorexV6 {
+              private val perms = arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION)
+              private fun r(s: String) = CmdResult(s)
+              private fun view(s: String, u: String) = CmdResult(s, Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+              private fun n(x: Double) = if (x % 1.0 == 0.0) x.toLong().toString() else String.format(Locale.US, "%.2f", x)
+              private fun gcd(a: Long, b: Long): Long = if (b == 0L) a else gcd(b, a % b)
+
+              private fun needLoc(ctx: Context, say: String, job: () -> String): CmdResult =
+                  if (!DeviceCommands.hasLocationPermission(ctx)) CmdResult("Please allow location, then ask me again.", needPerms = perms)
+                  else CmdResult(say, task = job)
+
+              private fun fix(ctx: Context, f: (Location) -> String) = needLoc(ctx, "Checking your position.") {
+                  DeviceCommands.freshLocation(ctx)?.let(f) ?: "I could not get your position. Turn on location and try again."
+              }
+
+              private fun drive(ctx: Context, dest: String, label: String, mode: String): CmdResult {
+                  val i = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(dest) + "&mode=" + mode))
+                  if (ctx.packageManager.getLaunchIntentForPackage("com.google.android.apps.maps") != null) i.setPackage("com.google.android.apps.maps")
+                  else i.data = Uri.parse("https://www.google.com/maps/dir/?api=1&destination=" + Uri.encode(dest))
+                  return CmdResult("Starting directions to $label.", i)
+              }
+
+              fun handle(ctx: Context, raw: String, t: String): CmdResult? {
+                  val s = t.replace(Regex("^(?:(?:can|could|will) you |please |abeg |oya )+"), "").removeSuffix(" please").trim()
+                  fun g(p: String): List<String>? = Regex(p).matchEntire(s)?.groupValues
+                  val spots = ctx.getSharedPreferences("morex_spots", Context.MODE_PRIVATE)
+                  fun at(name: String): Pair<Double, Double>? = spots.getString(name, null)?.split(",")?.let { Pair(it[0].toDouble(), it[1].toDouble()) }
+
+                  if (s.split(" ").size <= 10 && Regex("\\bwhere (?:exactly |actually )?(?:am i|i am)\\b").containsMatchIn(s))
+                      return needLoc(ctx, "Finding your exact position.") { DeviceCommands.describeLocation(ctx) }
+
+                  // 1 save spot
+                  g("(?:save|remember) this (?:spot|place)(?: as (.+))?")?.let { m ->
+                      val name = m[1].ifBlank { "this spot" }
+                      return fix(ctx) { l ->
+                          if (l.accuracy > 60f) "The signal is weak, so I did not save it. Move outside and try again."
+                          else {
+                              spots.edit().putString(name, "${l.latitude},${l.longitude}").putString("_last", "${l.latitude},${l.longitude}").apply()
+                              "Saved $name."
+                          }
+                      }
+                  }
+                  // 2 directions to a saved spot, or any named place
+                  g("(direct me|guide me|navigate me|navigate|take me|walk me|drive me|directions|give me directions|show me the way|how do i get) to (.+)")?.let { m ->
+                      val walk = m[1] == "walk me" || s.endsWith(" on foot")
+                      val d = m[2].removeSuffix(" on foot").trim()
+                      val vague = d in listOf("this spot", "that spot", "this place", "the spot", "my spot")
+                      val p = at(d) ?: if (vague) at("_last") else null
+                      if (p != null) return drive(ctx, "${p.first},${p.second}", d, if (walk) "w" else "d")
+                      if (vague) return r("No spot is saved yet. Tell me the place name, or stand there and say save this spot.")
+                      if (m[1] != "take me" && d !in listOf("my car", "sleep", "bed")) return drive(ctx, d, d, if (walk) "w" else "d")
+                  }
+                  // 3 list spots
+                  if (g("(?:list|show|what are) my (?:saved )?spots") != null) {
+                      val k = spots.all.keys.filter { it != "_last" }
+                      return r(if (k.isEmpty()) "You have no saved spots." else "Your spots: " + k.joinToString(", "))
+                  }
+                  // 4 forget spot
+                  g("forget spot (.+)")?.let { spots.edit().remove(it[1]).apply(); return r("Removed ${it[1]}.") }
+                  // 5 distance to spot
+                  g("how far (?:am i from|is) (.+)")?.let { m ->
+                      val p = at(m[1])
+                      if (p != null) return fix(ctx) { l ->
+                          val out = FloatArray(1)
+                          Location.distanceBetween(l.latitude, l.longitude, p.first, p.second, out)
+                          "${m[1]} is about ${out[0].toInt()} meters away in a straight line."
+                      }
+                  }
+                  // 6-10 position details
+                  if (s == "my coordinates") return fix(ctx) { "Latitude ${it.latitude}, longitude ${it.longitude}." }
+                  if (s == "how accurate is my location") return fix(ctx) { "Accurate to about ${it.accuracy.toInt()} meters." }
+                  if (s == "my altitude") return fix(ctx) { if (it.hasAltitude()) "About ${it.altitude.toInt()} meters altitude." else "Altitude is not available." }
+                  if (s == "my speed") return fix(ctx) { "About ${(it.speed * 3.6f).toInt()} kilometers per hour." }
+                  if (s == "copy my location") return fix(ctx) {
+                      val c = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      c.setPrimaryClip(ClipData.newPlainText("location", "https://maps.google.com/?q=${it.latitude},${it.longitude}"))
+                      "Your location link is copied."
+                  }
+                  // 11 vowels
+                  g("count (?:the )?vowels in (.+)")?.let { m -> return r("${m[1].count { it in "aeiou" }} vowels.") }
+                  // 12-15 maps
+                  g("(?:bus|transit) (?:directions )?to (.+)")?.let { return view("Showing public transport to ${it[1]}.", "https://www.google.com/maps/dir/?api=1&travelmode=transit&destination=" + Uri.encode(it[1])) }
+                  g("(?:bike|okada) (?:me |directions )?to (.+)")?.let { return drive(ctx, it[1], it[1], "l") }
+                  if (s == "show traffic") return view("Opening traffic.", "https://www.google.com/maps/@?api=1&map_action=map&layer=traffic")
+                  if (s == "satellite view") return view("Opening satellite view.", "https://www.google.com/maps/@?api=1&map_action=map&basemap=satellite")
+
+                  val v = Regex("\\d+(?:\\.\\d+)?").findAll(s.replace(Regex("(?<=\\d),(?=\\d{3}\\b)"), "")).map { it.value.toDouble() }.toList()
+                  // 16-17 school
+                  g("(?:waec )?grade (?:for )?(\\d{1,3})")?.let { m ->
+                      val x = m[1].toInt()
+                      if (x <= 100) return r("$x is " + when { x >= 75 -> "A1"; x >= 70 -> "B2"; x >= 65 -> "B3"; x >= 60 -> "C4"; x >= 55 -> "C5"; x >= 50 -> "C6"; x >= 45 -> "D7"; x >= 40 -> "E8"; else -> "F9" })
+                  }
+                  if (g("score \\d+ (?:out of|over) \\d+") != null && v[1] > 0) return r("That is ${n(v[0] * 100 / v[1])} percent.")
+                  // 18-20 number lists
+                  if (s.startsWith("average of") && v.isNotEmpty()) return r("The average is ${n(v.average())}.")
+                  if (s.startsWith("sum of") && v.isNotEmpty()) return r("The sum is ${n(v.sum())}.")
+                  if (s.startsWith("highest and lowest") && v.isNotEmpty()) return r("Highest ${n(v.maxOf { it })}, lowest ${n(v.minOf { it })}.")
+                  // 21 phonetic alphabet
+                  g("phonetic (.+)")?.let { m ->
+                      val a = "alpha bravo charlie delta echo foxtrot golf hotel india juliett kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu".split(" ")
+                      return r(m[1].filter { it in 'a'..'z' }.map { a[it - 'a'] }.joinToString(", "))
+                  }
+                  // 22-27 money, health, shapes
+                  if (g("discount .*") != null && v.size == 2) return r("You pay ${n(v[1] - v[1] * v[0] / 100)}.")
+                  if (g("split .*") != null && v.size == 2 && v[1] > 0) return r("Each person pays ${n(v[0] / v[1])}.")
+                  if (s.startsWith("simple interest") && v.size == 3) return r("The interest is ${n(v[0] * v[1] * v[2] / 100)}.")
+                  if (s.startsWith("bmi") && v.size == 2 && v[1] > 0) { val h = if (v[1] > 3) v[1] / 100 else v[1]; return r("Your BMI is ${n(v[0] / (h * h))}.") }
+                  if (s.startsWith("area of rectangle") && v.size == 2) return r("The area is ${n(v[0] * v[1])}.")
+                  if (s.startsWith("area of circle") && v.size == 1) return r("The area is ${n(Math.PI * v[0] * v[0])}.")
+                  // 28-36 number work
+                  g("is (\\d{1,12}) (even|odd|prime)")?.let { m ->
+                      val x = m[1].toLong()
+                      if (m[2] == "prime") {
+                          val prime = x > 1 && (2L..Math.sqrt(x.toDouble()).toLong()).none { x % it == 0L }
+                          return r(if (prime) "Yes, $x is prime." else "No, $x is not prime.")
+                      }
+                      return r("$x is " + (if (x % 2 == 0L) "even." else "odd."))
+                  }
+                  g("factorial of (\\d{1,2})")?.let { m -> val x = m[1].toInt(); if (x <= 20) return r("${(1..x).fold(1L) { a, b -> a * b }}") }
+                  g("factors of (\\d{1,7})")?.let { m -> val x = m[1].toInt(); return r((1..x).filter { x % it == 0 }.joinToString(", ")) }
+                  g("(hcf|gcd|lcm) of (\\d{1,9}) and (\\d{1,9})")?.let { m ->
+                      val a = m[2].toLong(); val b = m[3].toLong()
+                      if (a > 0 && b > 0) return r(if (m[1] == "lcm") "${a / gcd(a, b) * b}" else "${gcd(a, b)}")
+                  }
+                  g("(\\d{1,4}) in roman(?: numerals?)?")?.let { m ->
+                      var x = m[1].toInt(); var out = ""
+                      val values = listOf(1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1)
+                      val signs = "M CM D CD C XC L XL X IX V IV I".split(" ")
+                      for (i in values.indices) while (x >= values[i]) { out += signs[i]; x -= values[i] }
+                      return r(out.toList().joinToString(" "))
+                  }
+                  g("(\\d{1,12}) in binary")?.let { return r(it[1].toLong().toString(2).toList().joinToString(" ")) }
+                  g("is (\\d{4}) a leap year")?.let { m -> val y = m[1].toInt(); return r(if (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) "Yes." else "No.") }
+                  // 37-40 words
+                  g("count (?:the )?words in (.+)")?.let { return r("${it[1].split(" ").size} words.") }
+                  g("reverse (?:the word )?(.+)")?.let { return r(it[1].reversed()) }
+                  g("is (.+) a palindrome")?.let { m -> val w = m[1].filter { it.isLetterOrDigit() }; return r(if (w == w.reversed()) "Yes." else "No.") }
+                  g("morse(?: code)? (?:for )?(.+)")?.let { m ->
+                      val c = ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --..".split(" ")
+                      return r(m[1].filter { it in 'a'..'z' }.map { c[it - 'a'].replace(".", "dot ").replace("-", "dash ") }.joinToString(", "))
+                  }
+                  return null
+              }
+          }
+          EOF
+
+      - name: Build MOOREX Hub APK v5.2
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -7502,17 +7683,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v5.0 Artifact
+      - name: Upload MOOREX Hub v5.2 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v5.0-APK
+          name: MOOREX-Hub-v5.2-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v5.0
+      - name: Publish Release v5.2
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.0.apk
-          gh release create "hub-v5-0-${{ github.run_number }}" MOOREX-Hub-v5.0.apk \
-            --title "MOOREX Hub APK v5.0 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v5.0: Morex as the phone assistant (press and hold Home), smarter commands, message confirmation, Audiomack play, hands-free quiz, 20+ new features; six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.2.apk
+          gh release create "hub-v5-2-${{ github.run_number }}" MOOREX-Hub-v5.2.apk \
+            --title "MOOREX Hub APK v5.2 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v5.2: Morex as the phone assistant (press and hold Home), smarter commands, message confirmation, Audiomack play, hands-free quiz, 20+ new features; six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
