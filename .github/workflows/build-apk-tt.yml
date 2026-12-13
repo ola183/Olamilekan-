@@ -2095,6 +2095,7 @@ jobs:
 
                   return help(t)
                       ?: MorexV6.handle(ctx, raw, t)
+                      ?: MorexV7.handle(ctx, raw, t)
                       ?: MorexV5.handle(ctx, raw, t)
                       ?: CommandBrain.handle(ctx, raw)
                       ?: voiceChange(ctx, t)
@@ -3101,6 +3102,7 @@ jobs:
           import android.speech.tts.UtteranceProgressListener
           import android.util.Base64
           import android.view.Gravity
+          import android.view.View
           import android.widget.LinearLayout
           import android.widget.TextView
           import androidx.activity.result.contract.ActivityResultContracts
@@ -3224,7 +3226,8 @@ jobs:
                   chatMine = null
                   chatGlow?.alpha = 0f
                   val mark = when {
-                      spoken.startsWith("Not quite") -> Emoji.e(0x274C)
+                      spoken.startsWith("Not quite") -> { QuizSound.wrong(); Emoji.e(0x274C) }
+                      QuizSound.isRight(spoken) -> { QuizSound.right(); if (chatEmoji.isNotEmpty()) chatEmoji else Emoji.e(0x2705) }
                       spoken.startsWith("No problem") -> Emoji.e(0x1F4A1)
                       chatEmoji.isNotEmpty() -> chatEmoji
                       else -> Emoji.e(0x1F916)
@@ -3862,8 +3865,8 @@ jobs:
               private fun handleSafety(text: String) {
                   val t = text.lowercase(Locale.US).trim().trimEnd('.', '?', '!')
                   Typewriter.type(label, text)
-                  val fine = Regex("\b(yes|yeah|yep|i am fine|i'm fine|i am okay|i'm okay|fine|okay|ok|good|safe)\b").containsMatchIn(t)
-                  val bad = Regex("\b(no|help|not okay|not fine|danger|emergency|hurt)\b").containsMatchIn(t)
+                  val fine = Regex("\\b(yes|yeah|yep|i am fine|i'm fine|i am okay|i'm okay|fine|okay|ok|good|safe)\\b").containsMatchIn(t)
+                  val bad = Regex("\\b(no|help|not okay|not fine|danger|emergency|hurt)\\b").containsMatchIn(t)
                   stage = 0
                   if (fine && !bad) {
                       sayAndFinish("Glad you are okay. Stay safe.")
@@ -7762,6 +7765,282 @@ jobs:
                   g("morse(?: code)? (?:for )?(.+)")?.let { m ->
                       val c = ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --..".split(" ")
                       return r(m[1].filter { it in 'a'..'z' }.map { c[it - 'a'].replace(".", "dot ").replace("-", "dash ") }.joinToString(", "))
+                  }
+                  return null
+              }
+          }
+          EOF
+
+      - name: Write MorexV7.kt (phone features and quiz sounds)
+        run: |
+          cat > app/src/main/java/com/olamoore/morex/MorexV7.kt <<'EOF'
+          package com.olamoore.morex
+          
+          import android.app.ActivityManager
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.StatFs
+          import android.os.SystemClock
+          import android.provider.AlarmClock
+          import android.provider.CalendarContract
+          import android.provider.CallLog
+          import android.provider.ContactsContract
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import android.view.KeyEvent
+          import java.util.Locale
+          
+          // Quiz sounds: a bell for a right answer, a buzz for a wrong one.
+          object QuizSound {
+              private val main = Handler(Looper.getMainLooper())
+              private val rightRe = Regex("^(correct|well done|yes, that is right|excellent|you got it)", RegexOption.IGNORE_CASE)
+          
+              fun isRight(s: String): Boolean = rightRe.containsMatchIn(s.trim())
+          
+              private fun beep(tone: Int, ms: Int) {
+                  try {
+                      val g = ToneGenerator(AudioManager.STREAM_MUSIC, 90)
+                      g.startTone(tone, ms)
+                      main.postDelayed({ try { g.release() } catch (_: Exception) {} }, ms + 300L)
+                  } catch (_: Exception) {
+                  }
+              }
+          
+              fun right() = beep(ToneGenerator.TONE_PROP_ACK, 300)
+              fun wrong() = beep(ToneGenerator.TONE_SUP_ERROR, 400)
+          }
+          
+          object MorexV7 {
+              private fun r(s: String) = CmdResult(s)
+              private fun go(say: String, i: Intent) = CmdResult(say, i)
+              private fun num(x: Double) = if (x % 1.0 == 0.0) x.toLong().toString() else String.format(Locale.US, "%.1f", x)
+              private fun gb(b: Long) = num(b / 1073741824.0)
+          
+              private fun needWrite(ctx: Context): CmdResult? {
+                  if (Settings.System.canWrite(ctx)) return null
+                  return CmdResult(
+                      "I need permission to change settings. Please allow Morex, then ask me again.",
+                      Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + ctx.packageName))
+                  )
+              }
+          
+              private fun key(ctx: Context, code: Int) {
+                  try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                      am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+                  } catch (_: Exception) {
+                  }
+              }
+          
+              private fun appPkg(ctx: Context, spoken: String): Pair<String, String>? {
+                  val want = spoken.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                  if (want.length < 2) return null
+                  val pm = ctx.packageManager
+                  val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  var best: Pair<String, String>? = null
+                  var bestLen = Int.MAX_VALUE
+                  for (ri in apps) {
+                      val name = ri.loadLabel(pm).toString()
+                      val k = name.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                      if (k.isEmpty()) continue
+                      val ok = k == want || k.startsWith(want) || (want.length >= 4 && k.contains(want))
+                      if (ok && k.length < bestLen) {
+                          bestLen = k.length
+                          best = Pair(name, ri.activityInfo.packageName)
+                      }
+                  }
+                  return best
+              }
+          
+              private val shortcuts = mapOf(
+                  "hotspot" to Settings.ACTION_WIRELESS_SETTINGS,
+                  "nfc" to Settings.ACTION_NFC_SETTINGS,
+                  "storage" to Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
+                  "apps" to Settings.ACTION_APPLICATION_SETTINGS,
+                  "language" to Settings.ACTION_LOCALE_SETTINGS,
+                  "date and time" to Settings.ACTION_DATE_SETTINGS,
+                  "developer" to Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+                  "accessibility" to Settings.ACTION_ACCESSIBILITY_SETTINGS,
+                  "security" to Settings.ACTION_SECURITY_SETTINGS,
+                  "privacy" to Settings.ACTION_PRIVACY_SETTINGS,
+                  "cast" to Settings.ACTION_CAST_SETTINGS,
+                  "vpn" to Settings.ACTION_VPN_SETTINGS,
+                  "keyboard" to Settings.ACTION_INPUT_METHOD_SETTINGS
+              )
+          
+              fun handle(ctx: Context, raw: String, t: String): CmdResult? {
+                  val s = t.replace(Regex("^(?:(?:can|could|will) you |please |abeg |oya )+"), "").removeSuffix(" please").trim()
+                  fun g(p: String): List<String>? = Regex(p).matchEntire(s)?.groupValues
+          
+                  // Camera, selfie, gallery
+                  if (g("(?:open|start) (?:the )?camera") != null || s == "take a photo" || s == "take a picture")
+                      return go("Opening the camera.", Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
+                  if (s == "take a selfie" || s == "open selfie camera" || s == "selfie mode")
+                      return go("Opening the front camera.", Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).putExtra("android.intent.extras.CAMERA_FACING", 1))
+                  if (g("(?:open|show) (?:my |the )?(?:gallery|photos|pictures|images)") != null)
+                      return go("Opening your gallery.", Intent(Intent.ACTION_VIEW, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
+          
+                  // Contacts and call log
+                  if (g("(?:open|show) (?:my |the )?contacts(?: list)?") != null)
+                      return go("Opening your contacts.", Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI))
+                  if (g("(?:open|show) (?:my |the )?(?:call log|call history|recent calls)") != null)
+                      return go("Opening your call log.", Intent(Intent.ACTION_VIEW, CallLog.Calls.CONTENT_URI))
+          
+                  // Play Store
+                  g("(?:install|download|search for|find) (?:the )?(.+?)(?: app)? (?:on|in|from) (?:the )?(?:google )?play ?store")?.let { m ->
+                      return go("Searching the Play Store for ${m[1]}.", Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=" + Uri.encode(m[1]) + "&c=apps")))
+                  }
+          
+                  // App info page
+                  g("(?:open )?(?:app info|app settings) (?:for|of) (?:the )?(.+?)(?: app)?")?.let { m ->
+                      val hit = appPkg(ctx, m[1])
+                      return if (hit == null) r("Sorry, I could not find an app called ${m[1]}.")
+                      else go("Opening ${hit.first} app info. You can clear data or uninstall from there.",
+                          Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + hit.second)))
+                  }
+          
+                  // Clipboard
+                  if (s == "read my clipboard" || s == "what is in my clipboard" || s == "what's in my clipboard" || s == "what did i copy") {
+                      val c = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      val txt = try { c.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString() } catch (_: Exception) { null }
+                      return r(if (txt.isNullOrBlank()) "Your clipboard is empty, or Android did not let me read it." else "You copied: " + txt.take(300))
+                  }
+          
+                  // Ringer, alarm, notification and call volume
+                  g("(ring|ringtone|alarm|notification|call) volume (up|down|max|mute|(?:to )?(\\d{1,3})(?: percent)?)")?.let { m ->
+                      val stream = when (m[1]) {
+                          "alarm" -> AudioManager.STREAM_ALARM
+                          "notification" -> AudioManager.STREAM_NOTIFICATION
+                          "call" -> AudioManager.STREAM_VOICE_CALL
+                          else -> AudioManager.STREAM_RING
+                      }
+                      return try {
+                          val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                          val max = am.getStreamMaxVolume(stream)
+                          when {
+                              m[3].isNotEmpty() -> {
+                                  val p = m[3].toInt().coerceIn(0, 100)
+                                  am.setStreamVolume(stream, max * p / 100, AudioManager.FLAG_SHOW_UI)
+                                  r(m[1] + " volume set to " + p + " percent.")
+                              }
+                              m[2] == "up" -> {
+                                  am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                                  r(m[1] + " volume up.")
+                              }
+                              m[2] == "max" -> {
+                                  am.setStreamVolume(stream, max, AudioManager.FLAG_SHOW_UI)
+                                  r(m[1] + " volume at maximum.")
+                              }
+                              m[2] == "mute" -> {
+                                  am.setStreamVolume(stream, 0, AudioManager.FLAG_SHOW_UI)
+                                  r(m[1] + " volume muted.")
+                              }
+                              else -> {
+                                  am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                                  r(m[1] + " volume down.")
+                              }
+                          }
+                      } catch (_: Exception) {
+                          r("Sorry, Android would not let me change that volume. Turn off Do Not Disturb and try again.")
+                      }
+                  }
+          
+                  // Music controls
+                  val code = when (s) {
+                      "pause music", "pause the music", "pause song" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                      "resume music", "resume the music", "continue music" -> KeyEvent.KEYCODE_MEDIA_PLAY
+                      "next song", "next track", "skip song", "skip this song", "skip track" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                      "previous song", "previous track", "last song" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                      "stop music", "stop the music" -> KeyEvent.KEYCODE_MEDIA_STOP
+                      else -> -1
+                  }
+                  if (code != -1) return CmdResult("Okay.", after = { key(ctx, code) })
+          
+                  // Auto-rotate and screen timeout
+                  g("turn (on|off) (?:the )?auto[ -]?rotat(?:e|ion)")?.let { m ->
+                      needWrite(ctx)?.let { return it }
+                      try {
+                          Settings.System.putInt(ctx.contentResolver, Settings.System.ACCELEROMETER_ROTATION, if (m[1] == "on") 1 else 0)
+                      } catch (_: Exception) {
+                          return r("Sorry, I could not change auto rotate.")
+                      }
+                      return r("Auto rotate is " + m[1] + ".")
+                  }
+                  g("(?:set )?screen timeout (?:to )?(\\d{1,3}) (second|seconds|minute|minutes)")?.let { m ->
+                      needWrite(ctx)?.let { return it }
+                      val ms = (m[1].toInt() * (if (m[2].startsWith("m")) 60000 else 1000)).coerceIn(15000, 1800000)
+                      try {
+                          Settings.System.putInt(ctx.contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, ms)
+                      } catch (_: Exception) {
+                          return r("Sorry, I could not change the screen timeout.")
+                      }
+                      return r("Screen timeout set to " + m[1] + " " + m[2] + ".")
+                  }
+          
+                  // Alarms and timers
+                  if (g("(?:show|open|list) (?:my )?alarms") != null) return go("Opening your alarms.", Intent(AlarmClock.ACTION_SHOW_ALARMS))
+                  if (g("(?:show|open|list) (?:my )?timers") != null) return go("Opening your timers.", Intent("android.intent.action.SHOW_TIMERS"))
+          
+                  // Phone status
+                  if (s in setOf("how much storage is left", "how much storage do i have left", "storage left", "free space", "how much free space do i have", "how much space is left", "how much storage do i have")) {
+                      val st = StatFs(Environment.getDataDirectory().path)
+                      return r("You have " + gb(st.availableBytes) + " gigabytes free out of " + gb(st.totalBytes) + ".")
+                  }
+                  if (s in setOf("how much ram is free", "how much memory is free", "ram left", "how much ram do i have left", "how much memory do i have left", "free memory")) {
+                      val mi = ActivityManager.MemoryInfo()
+                      (ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
+                      return r(gb(mi.availMem) + " gigabytes of memory are free out of " + gb(mi.totalMem) + ".")
+                  }
+                  if (s in setOf("what phone is this", "what phone do i have", "phone model", "what android version", "what android version is this", "android version", "what is my phone model"))
+                      return r("This is a " + Build.MANUFACTURER + " " + Build.MODEL + " running Android " + Build.VERSION.RELEASE + ".")
+                  if (s in setOf("am i online", "do i have internet", "am i connected", "am i on wifi", "internet status", "check my internet", "is my internet working")) {
+                      val say = try {
+                          val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                          val net = cm.activeNetwork
+                          val caps = if (net == null) null else cm.getNetworkCapabilities(net)
+                          when {
+                              caps == null -> "You are offline."
+                              caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "You are on Wi-Fi."
+                              caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "You are on mobile data."
+                              else -> "You are connected."
+                          }
+                      } catch (_: Exception) {
+                          "I could not check the network."
+                      }
+                      return r(say)
+                  }
+                  if (s in setOf("how long has my phone been on", "phone uptime", "how long has my phone been running")) {
+                      val m = SystemClock.elapsedRealtime() / 60000L
+                      val h = m / 60L
+                      return r(if (h >= 1L) "Your phone has been on for " + h + " hours and " + (m % 60L) + " minutes." else "Your phone has been on for " + m + " minutes.")
+                  }
+          
+                  // Email and calendar
+                  g("(?:compose|write|draft|start) (?:an |a )?email(?: to (.+))?")?.let { m ->
+                      var to = m[1].trim()
+                      if (to.contains(" at ")) to = to.replace(" at ", "@").replace(" dot ", ".").replace(" ", "")
+                      if (!to.contains("@")) to = ""
+                      return go("Opening a new email.", Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:" + Uri.encode(to, "@"))))
+                  }
+                  g("(?:add|create|schedule|set up) (?:an? )?(?:event|meeting|appointment)(?: called| named| for| about)? (.+?)(?: (?:to|on|in) my calendar)?")?.let { m ->
+                      val i = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI).putExtra(CalendarContract.Events.TITLE, m[1])
+                      return go("Opening a new calendar event called " + m[1] + ". Pick the time and tap save.", i)
+                  }
+          
+                  // Settings shortcuts
+                  g("(?:open|show|go to) (?:the |my )?(hotspot|nfc|storage|apps|language|date and time|developer|accessibility|security|privacy|cast|vpn|keyboard) (?:settings|options)")?.let { m ->
+                      return go("Opening " + m[1] + " settings.", Intent(shortcuts.getValue(m[1])))
                   }
                   return null
               }
