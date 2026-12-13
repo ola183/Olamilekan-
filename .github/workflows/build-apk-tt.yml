@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v5.2
+name: Build MOOREX Hub APK v5.3
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 52
-                  versionName = "5.2"
+                  versionCode = 53
+                  versionName = "5.3"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -1454,7 +1454,7 @@ jobs:
                       PendingIntent.getService(this, 79, drivingIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v5.2 Ready")
+                      .setContentTitle("MOOREX AI Hub v5.3 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -3135,6 +3135,102 @@ jobs:
               private lateinit var quizStatus: TextView
               private lateinit var heardView: TextView
               private var quiz: QuizController? = null
+              private var chatBox: android.widget.LinearLayout? = null
+              private var chatScroll: android.widget.ScrollView? = null
+              private var chatGlow: View? = null
+              private var chatStatus: TextView? = null
+              private var chatMine: TextView? = null
+              private var chatEmoji = ""
+
+              private fun chatPx(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun openChat() {
+                  val root = android.widget.LinearLayout(this)
+                  root.orientation = android.widget.LinearLayout.VERTICAL
+                  root.setBackgroundColor(0xFF151515.toInt())
+                  root.fitsSystemWindows = true
+                  val status = TextView(this)
+                  status.setTextColor(0xFFAAAAAA.toInt())
+                  status.textSize = 13f
+                  status.gravity = android.view.Gravity.CENTER
+                  status.setPadding(chatPx(12), chatPx(12), chatPx(12), chatPx(8))
+                  val box = android.widget.LinearLayout(this)
+                  box.orientation = android.widget.LinearLayout.VERTICAL
+                  box.setPadding(chatPx(18), 0, chatPx(18), chatPx(18))
+                  val scroll = android.widget.ScrollView(this)
+                  scroll.addView(box)
+                  box.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> chatDown() }
+                  val glow = View(this)
+                  glow.background = android.graphics.drawable.GradientDrawable(
+                      android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
+                      intArrayOf(0xEE3D7BFF.toInt(), 0x663D7BFF, 0x003D7BFF))
+                  glow.alpha = 0f
+                  val mic = TextView(this)
+                  mic.text = Emoji.e(0x1F3A4)
+                  mic.textSize = 24f
+                  mic.gravity = android.view.Gravity.CENTER
+                  val circle = android.graphics.drawable.GradientDrawable()
+                  circle.shape = android.graphics.drawable.GradientDrawable.OVAL
+                  circle.setColor(0xFF262626.toInt())
+                  mic.background = circle
+                  val bottom = android.widget.FrameLayout(this)
+                  bottom.addView(glow, android.widget.FrameLayout.LayoutParams(-1, -1))
+                  bottom.addView(mic, android.widget.FrameLayout.LayoutParams(chatPx(68), chatPx(68), android.view.Gravity.CENTER))
+                  (orbView.parent as? android.view.ViewGroup)?.removeView(orbView)
+                  root.addView(orbView, android.widget.LinearLayout.LayoutParams(chatPx(120), chatPx(120)).apply { gravity = android.view.Gravity.CENTER_HORIZONTAL; topMargin = chatPx(6) })
+                  root.addView(status, android.widget.LinearLayout.LayoutParams(-1, -2))
+                  root.addView(scroll, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+                  root.addView(bottom, android.widget.LinearLayout.LayoutParams(-1, chatPx(140)))
+                  chatBox = box
+                  chatScroll = scroll
+                  chatGlow = glow
+                  chatStatus = status
+                  chatMine = null
+                  setContentView(root)
+              }
+
+              private fun chatDown() {
+                  chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              private fun chatBubble(mine: Boolean): TextView {
+                  val tv = TextView(this)
+                  tv.setTextColor(Color.WHITE)
+                  tv.textSize = 17f
+                  tv.setPadding(chatPx(if (mine) 18 else 0), chatPx(10), chatPx(if (mine) 18 else 0), chatPx(10))
+                  if (mine) {
+                      val pill = android.graphics.drawable.GradientDrawable()
+                      pill.cornerRadius = chatPx(22).toFloat()
+                      pill.setColor(0xFF1B2A3F.toInt())
+                      tv.background = pill
+                  }
+                  val lp = android.widget.LinearLayout.LayoutParams(-2, -2)
+                  lp.gravity = if (mine) android.view.Gravity.END else android.view.Gravity.START
+                  lp.topMargin = chatPx(14)
+                  if (mine) lp.leftMargin = chatPx(48)
+                  chatBox?.addView(tv, lp)
+                  return tv
+              }
+
+              private fun chatUser(text: String, done: Boolean) {
+                  if (chatBox == null || text.isBlank()) return
+                  val bubble = chatMine ?: chatBubble(true)
+                  bubble.text = text
+                  chatMine = if (done) null else bubble
+              }
+
+              private fun chatBot(spoken: String) {
+                  if (chatBox == null) return
+                  chatMine = null
+                  chatGlow?.alpha = 0f
+                  val mark = when {
+                      spoken.startsWith("Not quite") -> Emoji.e(0x274C)
+                      spoken.startsWith("No problem") -> Emoji.e(0x1F4A1)
+                      chatEmoji.isNotEmpty() -> chatEmoji
+                      else -> Emoji.e(0x1F916)
+                  }
+                  Typewriter.type(chatBubble(false), mark + " " + Emoji.strip(spoken), targetMs = spoken.length * 60L)
+              }
               private var msgPending: MsgPending? = null
               private var duckReq: android.media.AudioFocusRequest? = null
               private var ducking = false
@@ -3273,7 +3369,7 @@ jobs:
                   }
 
                   val badge = TextView(this).apply {
-                      text = "\u2726  MOOREX  \u00B7  v5.2"
+                      text = "\u2726  MOOREX  \u00B7  v5.3"
                       setTextColor(0xFF7FE9D4.toInt())
                       textSize = 12f
                       letterSpacing = 0.18f
@@ -3336,22 +3432,6 @@ jobs:
                       LinearLayout.LayoutParams.WRAP_CONTENT,
                       LinearLayout.LayoutParams.WRAP_CONTENT
                   ).apply { topMargin = dp(6) })
-
-                  val endBtn = TextView(this).apply {
-                      text = "End"
-                      setTextColor(Color.WHITE)
-                      textSize = 15f
-                      gravity = Gravity.CENTER
-                      background = android.graphics.drawable.GradientDrawable().apply {
-                          cornerRadius = dp(30).toFloat()
-                          setColor(0xFFD93A3A.toInt())
-                      }
-                      setOnClickListener {
-                          MorexVoiceEngine.stop()
-                          finishQuiet()
-                      }
-                  }
-                  root.addView(endBtn, LinearLayout.LayoutParams(dp(110), dp(52)).apply { topMargin = dp(28) })
 
                   setContentView(root)
                   duckOthers()
@@ -3427,6 +3507,7 @@ jobs:
                       }
                       override fun onBeginningOfSpeech() {}
                       override fun onRmsChanged(rmsdB: Float) {
+                          chatGlow?.alpha = ((rmsdB + 2f) / 10f).coerceIn(0.25f, 1f)
                           val lv = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                           if (lv > orbView.level) orbView.level = lv
                       }
@@ -3485,6 +3566,7 @@ jobs:
                           if (gen != listenGen || finished) return
                           val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                           val qz = quiz
+                          if (qz != null && qz.active) chatUser(text, true)
                           if (qz != null && qz.active) {
                               heardView.visibility = android.view.View.GONE
                               qz.onHeard(text)
@@ -3531,6 +3613,7 @@ jobs:
                               val qzP = quiz
                               if ((qzP != null && qzP.active) || stage == 6) {
                                   heardView.text = Emoji.e(0x1F3A4) + " " + p
+                                  chatUser(p, false)
                                   heardView.visibility = android.view.View.VISIBLE
                                   return
                               }
@@ -4715,11 +4798,12 @@ jobs:
               }
 
               // Closes the screen after the voice finished, but only once the text has finished typing too.
-              // ---- v5.2: hands-free quiz ----
+              // ---- v5.3: hands-free quiz ----
               private fun startQuiz(topic: String?) {
                   held.setLength(0)
                   stage = 0
                   window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  openChat()
                   val q = QuizController(quizHost)
                   quiz = q
                   q.start(topic)
@@ -4732,25 +4816,31 @@ jobs:
 
                   override fun say(spoken: String, then: () -> Unit) {
                       if (finished) return
+                      chatBot(spoken)
                       orbView.mode = 3
-                      MorexVoiceEngine.speakThen(this@VoiceActivity, spoken, "quiz-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
+                      MorexVoiceEngine.speakThen(this@VoiceActivity, Emoji.strip(spoken), "quiz-" + System.nanoTime(), TextToSpeech.QUEUE_FLUSH) {
                           handler.postDelayed({ if (!finished) then() }, 350L)
                       }
                   }
 
                   override fun show(emoji: String, text: String, status: String) {
                       if (finished) return
+                      chatEmoji = emoji
+                      if (chatBox != null) {
+                          chatStatus?.text = status
+                          return
+                      }
                       quizEmoji.text = emoji
                       quizEmoji.visibility = if (emoji.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                       quizStatus.text = status
                       quizStatus.visibility = if (status.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
                       Typewriter.cancel(label)
-                      label.text = ""
-                      Typewriter.type(label, text)
+                      label.text = text
                   }
 
                   override fun listen() {
                       if (finished) return
+                      chatGlow?.alpha = 0.25f
                       setBeepMuted(true)
                       startListening(silent = true)
                       handler.postDelayed({ setBeepMuted(false) }, 700L)
@@ -4766,7 +4856,7 @@ jobs:
                   }
               }
 
-              // ---- v5.2: a message is read back and only sent after you confirm it ----
+              // ---- v5.3: a message is read back and only sent after you confirm it ----
               private fun startMsgFlow(p: MsgPending) {
                   msgPending = p
                   p.retries = 0
@@ -4890,7 +4980,7 @@ jobs:
                   MorexVoiceEngine.speak(this, say, "open")
               }
 
-              // ---- v5.2: other sounds get quieter (or pause) while the Morex screen is open ----
+              // ---- v5.3: other sounds get quieter (or pause) while the Morex screen is open ----
               @Suppress("DEPRECATION")
               private fun duckOthers() {
                   if (ducking) return
@@ -6010,7 +6100,7 @@ jobs:
                   toggle("Read messages aloud while driving", "driving_read", true)
                   editBox("Auto-reply message", "driving_message", "I am driving right now and cannot reply. I will get back to you as soon as I arrive.")
 
-                  section("Assistant and v5.2")
+                  section("Assistant and v5.3")
                   note("To open Morex when you press and hold the home button: Phone Settings > Apps > Default apps > Digital assistant app > Morex. You can also say: set Morex as my assistant.")
                   button("Open assistant settings") { open(Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS)) }
                   toggle("Show emojis on screen (they are never spoken)", "emoji_on", true)
@@ -6834,7 +6924,7 @@ jobs:
               }
           }
           EOF
-      - name: Write v5.2 assistant button, brain, quiz, emoji and extras
+      - name: Write v5.3 assistant button, brain, quiz, emoji and extras
         run: |
           set -e
       - name: Unpack bundled Kotlin sources
@@ -7605,6 +7695,20 @@ jobs:
                   if (s == "satellite view") return view("Opening satellite view.", "https://www.google.com/maps/@?api=1&map_action=map&basemap=satellite")
 
                   val v = Regex("\\d+(?:\\.\\d+)?").findAll(s.replace(Regex("(?<=\\d),(?=\\d{3}\\b)"), "")).map { it.value.toDouble() }.toList()
+                  // 41-50
+                  if (s.startsWith("perimeter of rectangle") && v.size == 2) return r("The perimeter is ${n(2 * (v[0] + v[1]))}.")
+                  if (s.startsWith("area of triangle") && v.size == 2) return r("The area is ${n(v[0] * v[1] / 2)}.")
+                  if (s.startsWith("volume of box") && v.size == 3) return r("The volume is ${n(v[0] * v[1] * v[2])}.")
+                  if (s.startsWith("volume of cylinder") && v.size == 2) return r("The volume is ${n(Math.PI * v[0] * v[0] * v[1])}.")
+                  if (s.startsWith("compound interest") && v.size == 3) return r("The interest is ${n(v[0] * Math.pow(1 + v[1] / 100, v[2]) - v[0])}.")
+                  if (s.startsWith("percentage change") && v.size == 2 && v[0] != 0.0) return r("The change is ${n((v[1] - v[0]) * 100 / v[0])} percent.")
+                  if (s.startsWith("median of") && v.isNotEmpty()) {
+                      val o = v.sorted()
+                      return r("The median is ${n((o[(o.size - 1) / 2] + o[o.size / 2]) / 2)}.")
+                  }
+                  if (s.startsWith("average speed") && v.size == 2 && v[1] > 0) return r("The speed is ${n(v[0] / v[1])} kilometers per hour.")
+                  if (s.startsWith("age if born in") && v.size == 1) return r("About ${java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) - v[0].toInt()} years.")
+                  if (s.startsWith("cube of") && v.size == 1) return r("The cube is ${n(v[0] * v[0] * v[0])}.")
                   // 16-17 school
                   g("(?:waec )?grade (?:for )?(\\d{1,3})")?.let { m ->
                       val x = m[1].toInt()
@@ -7664,7 +7768,7 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v5.2
+      - name: Build MOOREX Hub APK v5.3
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -7683,17 +7787,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v5.2 Artifact
+      - name: Upload MOOREX Hub v5.3 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v5.2-APK
+          name: MOOREX-Hub-v5.3-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v5.2
+      - name: Publish Release v5.3
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.2.apk
-          gh release create "hub-v5-2-${{ github.run_number }}" MOOREX-Hub-v5.2.apk \
-            --title "MOOREX Hub APK v5.2 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v5.2: Morex as the phone assistant (press and hold Home), smarter commands, message confirmation, Audiomack play, hands-free quiz, 20+ new features; six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.3.apk
+          gh release create "hub-v5-3-${{ github.run_number }}" MOOREX-Hub-v5.3.apk \
+            --title "MOOREX Hub APK v5.3 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v5.3: Morex as the phone assistant (press and hold Home), smarter commands, message confirmation, Audiomack play, hands-free quiz, 20+ new features; six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
