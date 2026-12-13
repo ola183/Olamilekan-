@@ -174,6 +174,7 @@ jobs:
               </queries>
 
               <application
+                  android:name=".MorexApp"
                   android:allowBackup="false"
                   android:icon="@drawable/ic_morex"
                   android:label="@string/app_name"
@@ -1493,7 +1494,15 @@ jobs:
                           startForeground(NOTIF_ID, notif)
                       }
                   } catch (_: Exception) {
-                      try { startForeground(NOTIF_ID, notif) } catch (_: Exception) {}
+                      try {
+                          if (Build.VERSION.SDK_INT >= 34) {
+                              ServiceCompat.startForeground(this, NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                          } else {
+                              startForeground(NOTIF_ID, notif)
+                          }
+                      } catch (_: Exception) {
+                          Diag.note(this, "service could not go foreground")
+                      }
                   }
               }
 
@@ -3518,6 +3527,15 @@ jobs:
                       override fun onEndOfSpeech() {}
                       override fun onError(error: Int) {
                           if (gen != listenGen || finished) return
+                          Diag.note(this@VoiceActivity, "listen error " + error + " (stage " + stage + ") after " + (android.os.SystemClock.uptimeMillis() - listenStartAt) + " ms")
+                          if ((error == 1 || error == 2 || error == 3 || error == 5 || error == 6 || error == 7 || error == 8) &&
+                              stage == 0 && !waiting && held.isEmpty() && !(quiz?.active ?: false) && quickRetries < 3 &&
+                              android.os.SystemClock.uptimeMillis() - listenStartAt < 2500L
+                          ) {
+                              quickRetries++
+                              handler.postDelayed({ if (!finished) startListening(true) }, 500L)
+                              return
+                          }
                           val qzE = quiz
                           if (qzE != null && qzE.active) {
                               qzE.onSilence()
@@ -3567,6 +3585,7 @@ jobs:
                       }
                       override fun onResults(results: Bundle?) {
                           if (gen != listenGen || finished) return
+                          quickRetries = 0
                           val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                           val qz = quiz
                           if (qz != null && qz.active) chatUser(text, true)
@@ -3643,7 +3662,17 @@ jobs:
                       putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
                       putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
                   }
-                  r.startListening(i)
+                  listenStartAt = android.os.SystemClock.uptimeMillis()
+                  handler.postDelayed({
+                      if (gen == listenGen && !finished) {
+                          try {
+                              r.startListening(i)
+                          } catch (e: Exception) {
+                              Diag.note(this, "startListening failed: " + e.message)
+                              sayAndFinish("Sorry, the microphone could not start.")
+                          }
+                      }
+                  }, if (silent) 0L else 250L)
               }
 
               private fun handleLocalCommand(raw: String): Boolean {
@@ -4495,6 +4524,7 @@ jobs:
 
               private fun sayAndFinish(text: String) {
                   if (finished) return
+                  Diag.note(this, "said: " + text.take(80))
                   orbView.mode = 3
                   Typewriter.type(label, Emoji.decorate(this, text))
                   MorexVoiceEngine.speak(this, text, "end")
@@ -4520,6 +4550,8 @@ jobs:
               private var beepMuted = false
               private var tickRunnable: Runnable? = null
               private var retriedOnce = false
+              private var listenStartAt = 0L
+              private var quickRetries = 0
 
               private val minuteWords = mapOf(
                   "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "seven" to 7,
@@ -5728,7 +5760,8 @@ jobs:
                           Manifest.permission.READ_PHONE_STATE,
                           Manifest.permission.READ_CALL_LOG,
                           Manifest.permission.READ_CONTACTS,
-                          Manifest.permission.CALL_PHONE
+                          Manifest.permission.CALL_PHONE,
+                          Manifest.permission.POST_NOTIFICATIONS
                       )
                   )
               }
@@ -6171,6 +6204,24 @@ jobs:
                   }
                   button("All app permissions") {
                       open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
+                  }
+
+                  section("Troubleshooting")
+                  note("If Morex closes by itself or says it did not hear you, tap the first button, then send me what it shows.")
+                  button("Show what went wrong last") {
+                      android.app.AlertDialog.Builder(this)
+                          .setTitle("Last problems")
+                          .setMessage(Diag.read(this))
+                          .setPositiveButton("Copy") { _, _ ->
+                              val c = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                              c.setPrimaryClip(android.content.ClipData.newPlainText("morex", Diag.read(this)))
+                          }
+                          .setNegativeButton("Close", null)
+                          .show()
+                  }
+                  button("Clear this list") {
+                      Diag.clear(this)
+                      Toast.makeText(this, "Cleared.", Toast.LENGTH_SHORT).show()
                   }
 
                   section("Reset")
@@ -8043,6 +8094,60 @@ jobs:
                       return go("Opening " + m[1] + " settings.", Intent(shortcuts.getValue(m[1])))
                   }
                   return null
+              }
+          }
+          EOF
+
+      - name: Write MorexDiag.kt (crash notebook)
+        run: |
+          cat > app/src/main/java/com/olamoore/morex/MorexDiag.kt <<'EOF'
+          package com.olamoore.morex
+
+          import android.app.Application
+          import android.content.Context
+          import java.io.PrintWriter
+          import java.io.StringWriter
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          // A small notebook of what went wrong: crashes and microphone errors. Shown in MOOREX Settings > Troubleshooting.
+          object Diag {
+              private fun sp(ctx: Context) = ctx.applicationContext.getSharedPreferences("morex_diag", Context.MODE_PRIVATE)
+
+              fun note(ctx: Context, text: String) {
+                  try {
+                      val stamp = SimpleDateFormat("d MMM HH:mm:ss", Locale.US).format(Date())
+                      val old = sp(ctx).getString("log", "") ?: ""
+                      val lines = (old + "\n" + stamp + "  " + text).trim().lines().takeLast(40)
+                      sp(ctx).edit().putString("log", lines.joinToString("\n")).commit()
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun read(ctx: Context): String {
+                  val l = sp(ctx).getString("log", "") ?: ""
+                  return if (l.isBlank()) "Nothing recorded yet." else l
+              }
+
+              fun clear(ctx: Context) {
+                  sp(ctx).edit().clear().commit()
+              }
+          }
+
+          class MorexApp : Application() {
+              override fun onCreate() {
+                  super.onCreate()
+                  val old = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      try {
+                          val sw = StringWriter()
+                          e.printStackTrace(PrintWriter(sw))
+                          Diag.note(this, "CRASH in " + t.name + ": " + sw.toString().lines().take(10).joinToString("\n"))
+                      } catch (_: Exception) {
+                      }
+                      old?.uncaughtException(t, e)
+                  }
               }
           }
           EOF
