@@ -1,4 +1,4 @@
-name: Build MOOREX Hub APK v5.3
+name: Build MOOREX Hub APK v5.4
 
 on:
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
                   applicationId = "com.olamoore.morex"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 53
-                  versionName = "5.3"
+                  versionCode = 54
+                  versionName = "5.4"
                   ndk {
                       abiFilters += listOf("armeabi-v7a")
                   }
@@ -158,11 +158,17 @@ jobs:
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
               <uses-permission android:name="android.permission.WRITE_SETTINGS" />
               <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
               <uses-feature android:name="android.hardware.camera" android:required="false" />
               <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
               <queries>
+                  <package android:name="com.whatsapp" />
+                  <package android:name="com.whatsapp.w4b" />
+                  <package android:name="com.facebook.katana" />
+                  <package android:name="com.facebook.orca" />
                   <intent>
                       <action android:name="android.speech.RecognitionService" />
                   </intent>
@@ -301,6 +307,25 @@ jobs:
                       </intent-filter>
                   </activity>
 
+                  <activity
+                      android:name=".AgentConfirmActivity"
+                      android:exported="false"
+                      android:launchMode="singleTop"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true"
+                      android:theme="@style/Theme.Morex" />
+
+                  <activity
+                      android:name=".MorexCallActivity"
+                      android:exported="false"
+                      android:label="Call Morex"
+                      android:screenOrientation="portrait"
+                      android:theme="@style/Theme.Morex" />
+
+                  <receiver
+                      android:name=".PostAlarmReceiver"
+                      android:exported="false" />
+
                   <provider
                       android:name="androidx.core.content.FileProvider"
                       android:authorities="com.olamoore.morex.fileprovider"
@@ -318,7 +343,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">MOOREX AI</string>
-              <string name="a11y_description">Lets MOOREX lock your screen, open the power menu, scroll, and go home or back when you ask by voice. It can see only WhatsApp and Audiomack windows, and only for a few seconds after you confirm a message or ask it to play a song, so it can tap Send or Play for you. It does not see what you type.</string>
+              <string name="a11y_description">Lets MOOREX lock your screen, open the power menu, scroll, and go home or back when you ask by voice. It can see only WhatsApp, WhatsApp Business, Facebook and Audiomack windows, and only for a short time after you confirm a message, ask it to play a song, or a post you scheduled is due, so it can tap Send, Play or Post for you. It does not see what you type.</string>
           </resources>
           EOF
 
@@ -344,6 +369,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <paths>
               <cache-path name="photos" path="photos/" />
+              <files-path name="posts" path="posts/" />
           </paths>
           EOF
 
@@ -726,6 +752,10 @@ jobs:
               fun isSpeaking(): Boolean {
                   return try { tts?.isSpeaking == true } catch (_: Exception) { false }
               }
+
+              fun supports(tag: String): Boolean {
+                  return try { (tts?.isLanguageAvailable(Locale.forLanguageTag(tag)) ?: -2) >= TextToSpeech.LANG_AVAILABLE } catch (_: Exception) { false }
+              }
           }
           EOF
 
@@ -876,7 +906,7 @@ jobs:
                   } else if (getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("meeting_mode", false)) {
                       handleMeeting(msgItem, isGroup)
                   } else if (!(getSharedPreferences("morex_settings", Context.MODE_PRIVATE).getBoolean("msg_quiet", false) && MorexExtras.inQuiet(this))) {
-                      announce(msgItem)
+                      if (!MorexAgent.handle(this, item.packageName, sender, body, isGroup, notif)) announce(msgItem)
                   }
               }
 
@@ -1501,7 +1531,7 @@ jobs:
                       PendingIntent.getService(this, 79, drivingIntent, clapFlags)
                   }
                   return NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("MOOREX AI Hub v5.3 Ready")
+                      .setContentTitle("MOOREX AI Hub v5.4 Ready")
                       .setContentText("Tap to talk to Morex")
                       .setSmallIcon(R.drawable.ic_morex)
                       .setContentIntent(pi)
@@ -2590,9 +2620,9 @@ jobs:
               }
 
               private fun liveCamera(ctx: Context, t: String): CmdResult? {
-                  val on = Regex("^(please )?(start |open |turn on |begin )?(the )?(live camera|camera mode|live vision)( mode)?( please)?$|^(keep describing|describe continuously|be my eyes)( what you see)?( please)?$").containsMatchIn(t)
+                  val on = Regex("^(please )?(start |open |turn on |begin )?(the )?(live camera|camera mode|live vision|voice call|morex call|live call|a call|call morex)( mode)?( please)?$|^(keep describing|describe continuously|be my eyes)( what you see)?( please)?$").containsMatchIn(t)
                   if (!on) return null
-                  return CmdResult("Starting live camera.", Intent(ctx, LiveCameraActivity::class.java))
+                  return CmdResult("Starting the call.", Intent(ctx, MorexCallActivity::class.java))
               }
 
               private fun openHistory(ctx: Context, t: String): CmdResult? {
@@ -3445,7 +3475,7 @@ jobs:
                   }
 
                   val badge = TextView(this).apply {
-                      text = "\u2726  MOOREX  \u00B7  v5.3"
+                      text = "\u2726  MOOREX  \u00B7  v5.4"
                       setTextColor(0xFF7FE9D4.toInt())
                       textSize = 12f
                       letterSpacing = 0.18f
@@ -4513,6 +4543,7 @@ jobs:
                   } else {
                       s += "\n\n(Write so it reads well aloud, with no markdown symbols.)"
                   }
+                  s += "\n\n(" + MorexLang.rule(this, true) + ")"
                   return s
               }
 
@@ -6107,374 +6138,6 @@ jobs:
           }
           EOF
 
-          cat > app/src/main/java/com/olamoore/morex/SettingsActivity.kt <<'EOF'
-          package com.olamoore.morex
-
-          import android.content.Context
-          import android.content.Intent
-          import android.content.SharedPreferences
-          import android.graphics.Color
-          import android.graphics.Typeface
-          import android.net.Uri
-          import android.os.Bundle
-          import android.provider.Settings
-          import android.text.Editable
-          import android.text.TextWatcher
-          import android.view.View
-          import android.widget.AdapterView
-          import android.widget.ArrayAdapter
-          import android.widget.Button
-          import android.widget.EditText
-          import android.widget.LinearLayout
-          import android.widget.ScrollView
-          import android.widget.SeekBar
-          import android.widget.Spinner
-          import android.widget.TextView
-          import android.widget.Toast
-          import androidx.appcompat.app.AppCompatActivity
-          import androidx.appcompat.widget.SwitchCompat
-          import java.util.Locale
-
-          class SettingsActivity : AppCompatActivity() {
-
-              private lateinit var prefs: SharedPreferences
-              private lateinit var col: LinearLayout
-
-              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  prefs = getSharedPreferences("morex_settings", Context.MODE_PRIVATE)
-
-                  val scroll = ScrollView(this)
-                  scroll.setBackgroundColor(0xFF050914.toInt())
-                  col = LinearLayout(this)
-                  col.orientation = LinearLayout.VERTICAL
-                  col.setPadding(dp(20), dp(28), dp(20), dp(40))
-                  scroll.addView(col)
-                  setContentView(scroll)
-
-                  label("MOOREX Settings", 24f, true, Color.WHITE)
-                  label("Everything saves automatically.", 14f, false, 0xFF9FB6CC.toInt())
-
-                  section("Voice")
-                  toggle("Use Morex voice styles (off = normal phone voice)", "calm_male_voice", true)
-                  choice("Voice style", listOf("Man (calm)", "Woman", "Old man", "Small boy", "Girl", "Robot"), listOf("man", "woman", "old_man", "boy", "girl", "robot"), "voice_style", "man")
-                  slider("Speaking speed (1.00 = normal for this voice)", "speech_rate_mult", 0.5f)
-                  slider("Voice pitch (1.00 = normal for this voice)", "speech_pitch_mult", 0.5f)
-                  button("Next voice of this style (if it sounds wrong)") {
-                      val msg = MorexVoiceEngine.nextVoice(this)
-                      MorexVoiceEngine.speak(this, msg)
-                  }
-                  button("Test the voice") {
-                      MorexVoiceEngine.speak(this, "Hello, this is how I sound.")
-                  }
-
-                  toggle("Type out what I say and Morex answers", "typewriter", true)
-                  choice("Typing speed", listOf("Slow", "Normal", "Fast"), listOf("slow", "normal", "fast"), "typing_speed", "normal")
-                  toggle("Double-check answers and correct mistakes (slower)", "self_check", false)
-                  toggle("Buzz when Morex starts listening", "haptics", true)
-                  editBox("What should Morex call you? (for example Ola)", "user_name", "")
-
-                  section("Listening")
-                  choice("How long Morex waits for you to finish", listOf("Quick (answers at once)", "Normal (about 1.5 seconds)", "Patient (about 3 seconds)"), listOf("quick", "normal", "patient"), "patience", "normal")
-                  note("Say: give me 5 minutes, or: wait for a while. Morex listens quietly with a countdown, and answers everything together when the time is up or when you say I am done.")
-
-                  section("Orb style")
-                  choice("Orb colours", listOf("Aurora (new)", "Classic green", "Royal gold", "Ice", "Sunset"), listOf("aurora", "classic", "royal", "ice", "sunset"), "orb_theme", "aurora")
-
-                  section("Language")
-                  note("Morex listens for the language you pick here. If you turn on the second switch, Morex answers in the language you speak, for example Pidgin, Yoruba, Hausa, Igbo or French.")
-                  choice(
-                      "Language I speak to Morex",
-                      listOf("English (US)", "English (Nigeria)", "Yoruba", "Hausa", "Igbo", "French"),
-                      listOf("en-US", "en-NG", "yo-NG", "ha-NG", "ig-NG", "fr-FR"),
-                      "recog_lang", "en-US"
-                  )
-                  toggle("Answer in the language I speak", "reply_lang_auto", true)
-
-                  section("Answers")
-                  choice(
-                      "How much Morex says",
-                      listOf("Full answer", "Short answer (two sentences)"),
-                      listOf("full", "short"),
-                      "answer_length", "full"
-                  )
-                  toggle("End answers with: If you need more, open the Morex app", "more_hint", true)
-                  toggle("Say Hey, I'm listening when I open Morex", "open_greeting", true)
-                  button("Open conversation history") {
-                      open(Intent(this, HistoryActivity::class.java))
-                  }
-
-                  section("Messages and calls")
-                  toggle("Read incoming messages aloud (WhatsApp, SMS, Telegram, Messenger)", "read_messages", true)
-                  toggle("Ask if I want to reply", "reply_ask", true)
-                  toggle("Never start a voice reply with the yes I said to confirm", "strip_yes", true)
-                  toggle("Announce who is calling", "caller_announce", true)
-                  toggle("Do not read messages aloud during quiet hours", "msg_quiet", false)
-
-                  section("Driving mode")
-                  note("When driving mode is on, Morex reads your messages aloud and sends an automatic reply to each person (never to groups, and only once every 30 minutes per person). You can also switch it from the Morex notification.")
-                  toggle("Driving mode", "driving_mode", false)
-                  toggle("Read messages aloud while driving", "driving_read", true)
-                  editBox("Auto-reply message", "driving_message", "I am driving right now and cannot reply. I will get back to you as soon as I arrive.")
-
-                  section("Assistant and v5.3")
-                  note("To open Morex when you press and hold the home button: Phone Settings > Apps > Default apps > Digital assistant app > Morex. You can also say: set Morex as my assistant.")
-                  button("Open assistant settings") { open(Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS)) }
-                  toggle("Show emojis on screen (they are never spoken)", "emoji_on", true)
-                  toggle("Tap Send in WhatsApp for me after I confirm", "auto_send", true)
-                  choice("Other sounds while Morex talks", listOf("Get quieter", "Pause", "Keep playing"), listOf("lower", "pause", "keep"), "bg_audio", "lower")
-                  choice("Music app for play commands", listOf("Audiomack", "Spotify", "Boomplay", "YouTube"), listOf("audiomack", "spotify", "boomplay", "youtube"), "music_app", "audiomack")
-                  choice("Default app for messages", listOf("WhatsApp", "Text message (SMS)"), listOf("whatsapp", "sms"), "default_chat_app", "whatsapp")
-
-                  section("Clap finder")
-                  toggle("Clap finder (3 claps)", "clap_enabled", true)
-                  toggle("Clap finder also works when the screen is on", "clap_screen_on", false)
-                  toggle("Clap finder answers at full volume", "clap_loud", true)
-                  choice(
-                      "Clap sensitivity",
-                      listOf("Low (needs loud claps)", "Normal", "High (hears soft claps)"),
-                      listOf("low", "normal", "high"),
-                      "clap_sensitivity", "normal"
-                  )
-
-                  section("Screen watching")
-                  toggle("Talk back automatically while watching my screen", "screen_convo", true)
-
-                  section("Live camera")
-                  button("Open live camera") {
-                      open(Intent(this, LiveCameraActivity::class.java))
-                  }
-                  toggle("Describe on its own when the view changes", "camera_auto", true)
-                  choice(
-                      "How often to describe",
-                      listOf("Every 5 seconds", "Every 10 seconds", "Every 20 seconds", "Every 30 seconds"),
-                      listOf("5", "10", "20", "30"),
-                      "camera_interval", "10"
-                  )
-
-                  section("Time and power")
-                  toggle("Say the time every hour", "hourly_time", true)
-                  val hours = ArrayList<String>()
-                  val hourValues = ArrayList<String>()
-                  for (h in 0..23) {
-                      val h12 = if (h % 12 == 0) 12 else h % 12
-                      hours.add(h12.toString() + (if (h < 12) " AM" else " PM"))
-                      hourValues.add(h.toString())
-                  }
-                  choice("Quiet hours start (no hourly time)", hours, hourValues, "quiet_start", "23")
-                  choice("Quiet hours end", hours, hourValues, "quiet_end", "6")
-                  toggle("Thank me when charging starts", "charge_thanks", true)
-                  toggle("Warn me when the battery is low or full", "battery_alerts", true)
-                  toggle("Show the floating orb", "orb_overlay", true)
-
-                  section("Permissions")
-                  button("Notification access (read messages)") {
-                      open(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                  }
-                  button("Display over other apps (floating orb)") {
-                      open(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
-                  }
-                  button("Accessibility (lock screen and power menu)") {
-                      open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                  }
-                  button("Change system settings (brightness)") {
-                      open(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + packageName)))
-                  }
-                  button("Do Not Disturb control") {
-                      open(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
-                  }
-                  button("All app permissions") {
-                      open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
-                  }
-
-                  section("Calls, meetings and extras")
-                  toggle("Offer to answer or reject calls by voice", "call_voice_answer", true)
-                  toggle("Meeting mode (quiet phone, auto-reply to messages)", "meeting_mode", false)
-                  editBox("Meeting auto-reply message", "meeting_message", "I am in a meeting right now. I will reply as soon as I am free.")
-                  editBox("Emergency numbers (separate with commas)", "emergency_numbers", "")
-                  editBox("Airtime balance code (leave empty for automatic)", "ussd_airtime", "")
-                  editBox("Data balance code (leave empty for automatic)", "ussd_data", "")
-
-                  section("Troubleshooting")
-                  note("If Morex closes by itself or says it did not hear you, tap the first button, then send me what it shows.")
-                  button("Show what went wrong last") {
-                      android.app.AlertDialog.Builder(this)
-                          .setTitle("Last problems")
-                          .setMessage(Diag.read(this))
-                          .setPositiveButton("Copy") { _, _ ->
-                              val c = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                              c.setPrimaryClip(android.content.ClipData.newPlainText("morex", Diag.read(this)))
-                          }
-                          .setNegativeButton("Close", null)
-                          .show()
-                  }
-                  button("Clear this list") {
-                      Diag.clear(this)
-                      Toast.makeText(this, "Cleared.", Toast.LENGTH_SHORT).show()
-                  }
-
-                  section("Reset")
-                  button("Reset all settings to default") {
-                      prefs.edit().clear().apply()
-                      Toast.makeText(this, "Settings reset.", Toast.LENGTH_SHORT).show()
-                      recreate()
-                  }
-              }
-
-              private fun label(t: String, size: Float, bold: Boolean, color: Int) {
-                  val tv = TextView(this)
-                  tv.text = t
-                  tv.textSize = size
-                  tv.setTextColor(color)
-                  if (bold) tv.setTypeface(tv.typeface, Typeface.BOLD)
-                  tv.setPadding(0, dp(6), 0, dp(6))
-                  col.addView(tv)
-              }
-
-              private fun note(t: String) {
-                  val tv = TextView(this)
-                  tv.text = t
-                  tv.textSize = 13f
-                  tv.setTextColor(0xFF9FB6CC.toInt())
-                  tv.setPadding(0, 0, 0, dp(6))
-                  col.addView(tv)
-              }
-
-              private fun section(t: String) {
-                  val row = LinearLayout(this)
-                  row.orientation = LinearLayout.HORIZONTAL
-                  row.gravity = android.view.Gravity.CENTER_VERTICAL
-                  row.setPadding(0, dp(28), 0, dp(8))
-                  val bar = View(this)
-                  val barBg = android.graphics.drawable.GradientDrawable(
-                      android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                      intArrayOf(0xFF2EE6A8.toInt(), 0xFF7C4DFF.toInt())
-                  )
-                  barBg.cornerRadius = dp(2).toFloat()
-                  bar.background = barBg
-                  row.addView(bar, LinearLayout.LayoutParams(dp(4), dp(18)))
-                  val tv = TextView(this)
-                  tv.text = t.uppercase(Locale.US)
-                  tv.textSize = 13f
-                  tv.letterSpacing = 0.12f
-                  tv.setTextColor(0xFFBFD4FF.toInt())
-                  tv.setTypeface(tv.typeface, Typeface.BOLD)
-                  tv.setPadding(dp(10), 0, 0, 0)
-                  row.addView(tv)
-                  col.addView(row)
-              }
-
-              private fun toggle(text: String, key: String, def: Boolean) {
-                  val sw = SwitchCompat(this)
-                  sw.text = text
-                  sw.setTextColor(Color.WHITE)
-                  sw.textSize = 16f
-                  sw.isChecked = prefs.getBoolean(key, def)
-                  sw.setPadding(dp(16), dp(12), dp(16), dp(12))
-                  val bg = android.graphics.drawable.GradientDrawable()
-                  bg.setColor(0xFF0C1630.toInt())
-                  bg.cornerRadius = dp(14).toFloat()
-                  bg.setStroke(dp(1), 0xFF1D2B4D.toInt())
-                  sw.background = bg
-                  sw.setOnCheckedChangeListener { _, checked ->
-                      prefs.edit().putBoolean(key, checked).apply()
-                  }
-                  val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                  lp.setMargins(0, 0, 0, dp(8))
-                  col.addView(sw, lp)
-              }
-
-              private fun slider(text: String, key: String, min: Float, def: Float = 1.0f) {
-                  val tv = TextView(this)
-                  tv.setTextColor(Color.WHITE)
-                  tv.textSize = 16f
-                  tv.setPadding(0, dp(10), 0, 0)
-                  val sb = SeekBar(this)
-                  sb.max = 150
-                  val cur = prefs.getFloat(key, def)
-                  sb.progress = ((cur - min) * 100f).toInt().coerceIn(0, 150)
-                  tv.text = text + ": " + String.format(Locale.US, "%.2f", cur)
-                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                          val v = min + progress / 100f
-                          tv.text = text + ": " + String.format(Locale.US, "%.2f", v)
-                          if (fromUser) prefs.edit().putFloat(key, v).apply()
-                      }
-
-                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                      override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                  })
-                  col.addView(tv)
-                  col.addView(sb)
-              }
-
-              private fun choice(title: String, names: List<String>, values: List<String>, key: String, def: String) {
-                  label(title, 15f, false, Color.WHITE)
-                  val sp = Spinner(this)
-                  val ad = ArrayAdapter(this, android.R.layout.simple_spinner_item, names)
-                  ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-                  sp.adapter = ad
-                  val idx = values.indexOf(prefs.getString(key, def) ?: def)
-                  if (idx >= 0) sp.setSelection(idx)
-                  var first = true
-                  sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                      override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                          if (first) {
-                              first = false
-                              return
-                          }
-                          prefs.edit().putString(key, values[position]).apply()
-                      }
-
-                      override fun onNothingSelected(parent: AdapterView<*>?) {}
-                  }
-                  col.addView(sp)
-              }
-
-              private fun editBox(title: String, key: String, def: String) {
-                  label(title, 15f, false, Color.WHITE)
-                  val et = EditText(this)
-                  et.setText(prefs.getString(key, def))
-                  et.setTextColor(Color.WHITE)
-                  et.setHintTextColor(0xFF9FB6CC.toInt())
-                  et.hint = def
-                  et.textSize = 15f
-                  et.minLines = 2
-                  et.addTextChangedListener(object : TextWatcher {
-                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                      override fun afterTextChanged(s: Editable?) {
-                          prefs.edit().putString(key, s?.toString() ?: "").apply()
-                      }
-                  })
-                  col.addView(et)
-              }
-
-              private fun button(text: String, onClick: () -> Unit) {
-                  val b = Button(this)
-                  b.text = text
-                  b.isAllCaps = false
-                  b.setTextColor(0xFF050914.toInt())
-                  val bg = android.graphics.drawable.GradientDrawable(
-                      android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
-                      intArrayOf(0xFF2EE6A8.toInt(), 0xFF6EC1FF.toInt())
-                  )
-                  bg.cornerRadius = dp(14).toFloat()
-                  b.background = bg
-                  b.setOnClickListener { onClick() }
-                  val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                  lp.setMargins(0, dp(6), 0, dp(6))
-                  col.addView(b, lp)
-              }
-
-              private fun open(i: Intent) {
-                  try { startActivity(i) } catch (_: Exception) {}
-              }
-          }
-          EOF
-
       - name: Write v3.9 history, live camera and accessibility classes
         run: |
           set -e
@@ -6906,10 +6569,14 @@ jobs:
                   val now = System.currentTimeMillis()
                   val armedSend = now < sendUntil
                   val armedPlay = now < playUntil
-                  if (!armedSend && !armedPlay) return
+                  val armedPost = MorexPoster.armed(now)
+                  if (!armedSend && !armedPlay && !armedPost) return
                   if (now - lastTry < 600L) return
                   val pkg = e.packageName?.toString() ?: return
-                  if (armedSend && (pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b")) {
+                  if (armedPost && pkg == MorexPoster.pkg) {
+                      lastTry = now
+                      MorexPoster.step(this, pkg)
+                  } else if (armedSend && (pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b")) {
                       lastTry = now
                       if (trySend(pkg)) sendUntil = 0L
                   } else if (armedPlay && pkg == playPkg) {
@@ -6993,7 +6660,7 @@ jobs:
               android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagDefault|flagReportViewIds"
-              android:packageNames="com.whatsapp,com.whatsapp.w4b,com.audiomack"
+              android:packageNames="com.whatsapp,com.whatsapp.w4b,com.audiomack,com.facebook.katana"
               android:canPerformGestures="true"
               android:canRetrieveWindowContent="true"
               android:description="@string/a11y_description"
@@ -8229,6 +7896,7 @@ jobs:
           class MorexApp : Application() {
               override fun onCreate() {
                   super.onCreate()
+                  try { MorexPoster.rescheduleAll(this) } catch (_: Exception) {}
                   val old = Thread.getDefaultUncaughtExceptionHandler()
                   Thread.setDefaultUncaughtExceptionHandler { t, e ->
                       try {
@@ -8671,7 +8339,256 @@ jobs:
           }
           EOF
 
-      - name: Build MOOREX Hub APK v5.3
+      - name: Unpack Morex Agent, Poster, Call and new Settings
+        run: |
+          set -e
+          base64 -d <<'B64' | tar xz -C app/src/main/java/com/olamoore/morex
+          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
+          B64
+          ls app/src/main/java/com/olamoore/morex | wc -l
+
+      - name: Build MOOREX Hub APK v5.4
         run: |
           set -o pipefail
           gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
@@ -8690,17 +8607,17 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
-      - name: Upload MOOREX Hub v5.3 Artifact
+      - name: Upload MOOREX Hub v5.4 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MOOREX-Hub-v5.3-APK
+          name: MOOREX-Hub-v5.4-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish Release v5.3
+      - name: Publish Release v5.4
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.3.apk
-          gh release create "hub-v5-3-${{ github.run_number }}" MOOREX-Hub-v5.3.apk \
-            --title "MOOREX Hub APK v5.3 (build ${{ github.run_number }})" \
-            --notes "MOOREX AI Hub APK v5.3: Morex as the phone assistant (press and hold Home), smarter commands, message confirmation, Audiomack play, hands-free quiz, 20+ new features; six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
+          cp app/build/outputs/apk/debug/app-debug.apk MOOREX-Hub-v5.4.apk
+          gh release create "hub-v5-4-${{ github.run_number }}" MOOREX-Hub-v5.4.apk \
+            --title "MOOREX Hub APK v5.4 (build ${{ github.run_number }})" \
+            --notes "MOOREX AI Hub APK v5.4: Morex Agent (AI replies you confirm, WhatsApp and Messenger, groups tagged), scheduled WhatsApp Business status and Facebook posts with AI captions, Morex voice call replaces live camera, redesigned settings. Earlier: Morex as the phone assistant (press and hold Home), smarter commands, message confirmation, Audiomack play, hands-free quiz, 20+ new features; six voice styles (man, woman, old man, small boy, girl, robot); typing effect for questions and answers; speech signals for the face page; weather, reminders, missed calls, conversions and more. Plus all v4.5 features."
